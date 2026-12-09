@@ -8,6 +8,8 @@ import {
   setCachedFrame,
   captureVideoFrame,
   filePosterCache,
+  resolveLocalAssetSrc,
+  setFilePoster,
 } from '../../utils/frameCacheService';
 
 interface MediaThumbnailProps {
@@ -19,27 +21,7 @@ interface MediaThumbnailProps {
   thumbnailUrl?: string;
 }
 
-function resolveThumbnailSrc(raw: string | null): string | null {
-  if (!raw) return null;
-  if (
-    raw.startsWith('data:') ||
-    raw.startsWith('http:') ||
-    raw.startsWith('https:') ||
-    raw.startsWith('blob:') ||
-    raw.startsWith('asset:')
-  ) {
-    return raw;
-  }
-  if (typeof window !== 'undefined') {
-    try {
-      const internals = (window as any).__TAURI_INTERNALS__;
-      if (internals?.convertFileSrc) {
-        return internals.convertFileSrc(raw, 'asset');
-      }
-    } catch {}
-  }
-  return raw;
-}
+const resolveThumbnailSrc = resolveLocalAssetSrc;
 
 export const MediaThumbnail: React.FC<MediaThumbnailProps> = ({
   filePath,
@@ -66,7 +48,7 @@ export const MediaThumbnail: React.FC<MediaThumbnailProps> = ({
   useEffect(() => {
     if (thumbnailUrl) {
       setPosterUrl(thumbnailUrl);
-      filePosterCache.set(filePath, thumbnailUrl);
+      setFilePoster(filePath, thumbnailUrl);
     } else {
       const cached = filePosterCache.get(filePath);
       if (cached) setPosterUrl(cached);

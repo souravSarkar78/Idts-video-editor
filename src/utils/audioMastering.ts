@@ -130,13 +130,17 @@ export async function loadAudioBuffer(filePath: string): Promise<AudioBuffer | n
     try {
       let arrayBuffer: ArrayBuffer | null = null;
 
-      // 1. If in Tauri desktop, read raw file bytes directly with std::fs::read via IPC
+      // 1. If in Tauri desktop, read raw file bytes directly via binary IPC Response
       if (typeof window !== 'undefined' && (window as any).__TAURI_INTERNALS__) {
         try {
           const { invoke } = await import('@tauri-apps/api/core');
-          const bytes = await invoke<number[]>('read_audio_file', { path: filePath });
-          if (bytes && bytes.length > 0) {
-            arrayBuffer = new Uint8Array(bytes).buffer;
+          const res = await invoke<ArrayBuffer | Uint8Array | number[]>('read_audio_file', { path: filePath });
+          if (res instanceof ArrayBuffer && res.byteLength > 0) {
+            arrayBuffer = res;
+          } else if (ArrayBuffer.isView(res) && res.byteLength > 0) {
+            arrayBuffer = res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength) as ArrayBuffer;
+          } else if (Array.isArray(res) && res.length > 0) {
+            arrayBuffer = new Uint8Array(res).buffer;
           }
         } catch (ipcErr) {
           console.warn('Tauri read_audio_file fallback to fetch:', ipcErr);

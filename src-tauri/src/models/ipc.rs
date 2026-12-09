@@ -759,6 +759,8 @@ pub struct Clip {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_position_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_synced: Option<bool>,
@@ -892,6 +894,7 @@ impl Clip {
             in_point_seconds: Some(0.0),
             out_point_seconds: Some(dur_sec),
             start_position_seconds: Some(start_sec),
+            start_time: Some(start_sec),
             duration_seconds: Some(dur_sec),
             is_synced: Some(false),
             sync_delta_seconds: None,
@@ -1328,7 +1331,7 @@ pub struct MediaBin {
 }
 
 /// Media Asset imported into the project Media Pool
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaAsset {
     pub id: String,
@@ -1485,6 +1488,12 @@ impl SyncPreset {
                 pattern: r"DJI_(\d{4})".to_string(),
                 description: "Matches DJI drone and Action camera clips".to_string(),
             },
+            SyncPreset {
+                id: "preset_tx_mic".to_string(),
+                name: "Wireless Mic / TX (TX01_MIC034_YYYYMMDD_HHMMSS)".to_string(),
+                pattern: r"(?:TX|RX)\d+(?:_MIC\d+)?_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})".to_string(),
+                description: "Matches wireless transmitter audio filenames like TX01_MIC034_20261209_193825_edit.wav".to_string(),
+            },
         ]
     }
 }
@@ -1546,6 +1555,10 @@ pub struct SyncRequest {
     pub mode: SyncMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_pattern: Option<String>,
     #[serde(default)]
     pub tracks: Vec<MediaTrack>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1600,6 +1613,19 @@ pub struct TrackSyncOffset {
     pub earliest_clip_timestamp: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_offsets: Option<Vec<ClipSyncOffset>>,
+}
+
+/// Payload item for batch clip repositioning IPC
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipRepositionItem {
+    pub clip_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_position_seconds: Option<f64>,
 }
 
 /// Hardware encoder types supported on Windows
@@ -1750,7 +1776,7 @@ mod tests {
     #[test]
     fn test_sync_preset_defaults() {
         let presets = SyncPreset::default_presets();
-        assert_eq!(presets.len(), 4);
+        assert_eq!(presets.len(), 5);
         assert!(presets[0].pattern.contains("VID_"));
     }
 

@@ -428,9 +428,10 @@ export const MediaPool: React.FC = () => {
     try {
       if (isTauri) {
         const paths = await tauriInvoke<string[]>('open_file_dialog');
-        if (paths && paths.length > 0) {
-          await importMediaBatch(paths);
-          setIsImporting(false);
+        if (paths !== null) {
+          if (paths.length > 0) {
+            await importMediaBatch(paths);
+          }
           return;
         }
       }
@@ -447,9 +448,10 @@ export const MediaPool: React.FC = () => {
     try {
       if (isTauri) {
         const paths = await tauriInvoke<string[]>('open_folder_dialog');
-        if (paths && paths.length > 0) {
-          await importMediaBatch(paths);
-          setIsImporting(false);
+        if (paths !== null) {
+          if (paths.length > 0) {
+            await importMediaBatch(paths);
+          }
           return;
         }
       }

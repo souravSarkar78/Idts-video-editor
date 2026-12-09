@@ -17,7 +17,7 @@ import { ErrorBoundary } from './components/ErrorBoundary/ErrorBoundary';
 import { Film, Music, Video, Sparkles, ChevronLeft, ChevronRight, AlertCircle, CheckCircle2, Info, X, RefreshCw } from 'lucide-react';
 import { useTimelineStore, updateAppTitle, isTauri } from './store/timelineStore';
 import { useShortcutStore, normalizeKeyEvent } from './store/shortcutStore';
-import { filePosterCache, getNearestCachedFrame } from './utils/frameCacheService';
+import { getFilePoster, getNearestCachedFrame, resolveLocalAssetSrc } from './utils/frameCacheService';
 import { unlockAudioContext } from './utils/audioMastering';
 
 export const App: React.FC = () => {
@@ -200,7 +200,34 @@ export const App: React.FC = () => {
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
 
+    let unlistenDragDrop: (() => void) | null = null;
+    let isDisposed = false;
+    if (isTauri) {
+      import('@tauri-apps/api/webview')
+        .then(({ getCurrentWebview }) =>
+          getCurrentWebview().onDragDropEvent((event) => {
+            if (event.payload.type === 'drop' && event.payload.paths?.length) {
+              const supportedExts = /\.(mp4|mov|mkv|avi|webm|m4v|wav|mp3|aac|m4a|flac|ogg)$/i;
+              const mediaPaths = event.payload.paths.filter((p) => supportedExts.test(p));
+              if (mediaPaths.length > 0) {
+                useTimelineStore.getState().importMediaBatch(mediaPaths);
+              }
+            }
+          })
+        )
+        .then((unlisten) => {
+          if (isDisposed) {
+            unlisten();
+          } else {
+            unlistenDragDrop = unlisten;
+          }
+        })
+        .catch(() => {});
+    }
+
     return () => {
+      isDisposed = true;
+      if (unlistenDragDrop) unlistenDragDrop();
       cleanupAutosave();
       window.removeEventListener('beforeunload', handleBeforeUnload);
     };
@@ -632,8 +659,8 @@ export const App: React.FC = () => {
       {/* Floating Ghost Card during Media Drag */}
       {activeDragAsset && (() => {
         const thumb =
-          activeDragAsset.asset.thumbnailUrl ||
-          filePosterCache.get(activeDragAsset.asset.filePath) ||
+          resolveLocalAssetSrc(activeDragAsset.asset.thumbnailUrl) ||
+          getFilePoster(activeDragAsset.asset.filePath) ||
           getNearestCachedFrame(activeDragAsset.asset.filePath, 0, 100);
 
         const durSec = activeDragAsset.asset.durationSeconds || 0;

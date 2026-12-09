@@ -90,20 +90,32 @@ pub fn extract_clip_thumbnail_file(source_path: &str) -> Result<String, String> 
     let ffmpeg_bin = find_ffmpeg_executable()
         .ok_or_else(|| "Could not locate sidecar FFmpeg binary".to_string())?;
 
+    let unique_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp_file = cache_dir.join(format!("thumb_{:016x}_{}.tmp.jpg", hash_val, unique_id));
+    let temp_str = temp_file.to_string_lossy().to_string();
+
     let mut cmd = std::process::Command::new(&ffmpeg_bin);
     cmd.args([
         "-y",
+        "-threads",
+        "2",
         "-ss",
         "00:00:01.000",
         "-i",
         source_path,
+        "-an",
+        "-sn",
+        "-dn",
         "-vframes",
         "1",
         "-vf",
         "scale=320:180:force_original_aspect_ratio=decrease",
         "-q:v",
         "3",
-        output_file.to_str().unwrap_or("thumb.jpg"),
+        &temp_str,
     ]);
 
     #[cfg(target_os = "windows")]
@@ -116,22 +128,31 @@ pub fn extract_clip_thumbnail_file(source_path: &str) -> Result<String, String> 
         .output()
         .map_err(|e| format!("Failed to execute FFmpeg for thumbnail extraction: {}", e))?;
 
-    if !output.status.success() {
-        // If seek at 1s failed (e.g. video shorter than 1s), retry at 00:00:00.000
+    let first_ok = output.status.success()
+        && std::fs::metadata(&temp_file).map(|m| m.len() > 100).unwrap_or(false);
+
+    if !first_ok {
+        let _ = std::fs::remove_file(&temp_file);
+        // If seek at 1s failed or produced empty frame (e.g. video shorter than 1s), retry at 00:00:00.000
         let mut fallback_cmd = std::process::Command::new(&ffmpeg_bin);
         fallback_cmd.args([
             "-y",
+            "-threads",
+            "2",
             "-ss",
             "00:00:00.000",
             "-i",
             source_path,
+            "-an",
+            "-sn",
+            "-dn",
             "-vframes",
             "1",
             "-vf",
             "scale=320:180:force_original_aspect_ratio=decrease",
             "-q:v",
             "3",
-            output_file.to_str().unwrap_or("thumb.jpg"),
+            &temp_str,
         ]);
 
         #[cfg(target_os = "windows")]
@@ -144,10 +165,21 @@ pub fn extract_clip_thumbnail_file(source_path: &str) -> Result<String, String> 
             .output()
             .map_err(|e| format!("Failed to execute fallback FFmpeg thumbnail: {}", e))?;
 
-        if !fb_output.status.success() {
+        let fb_ok = fb_output.status.success()
+            && std::fs::metadata(&temp_file).map(|m| m.len() > 100).unwrap_or(false);
+
+        if !fb_ok {
+            let _ = std::fs::remove_file(&temp_file);
             let err_msg = String::from_utf8_lossy(&fb_output.stderr);
             return Err(format!("FFmpeg thumbnail extraction failed: {}", err_msg));
         }
+    }
+
+    if let Err(_) = std::fs::rename(&temp_file, &output_file) {
+        if !output_file.exists() {
+            let _ = std::fs::copy(&temp_file, &output_file);
+        }
+        let _ = std::fs::remove_file(&temp_file);
     }
 
     Ok(output_file.to_string_lossy().to_string())

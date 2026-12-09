@@ -370,6 +370,10 @@ export const Timeline: React.FC = () => {
     isShift: boolean;
   } | null>(null);
 
+  // Selection completeness guard ref to prevent stale closures during drag sessions
+  const selectedClipIdsRef = useRef<string[]>(selectedClipIds);
+  selectedClipIdsRef.current = selectedClipIds;
+
   const [draggingClip, setDraggingClip] = useState<{
     id: string;
     sourceTrackId: string;
@@ -379,6 +383,7 @@ export const Timeline: React.FC = () => {
     initialStartSec: number;
     mediaType?: string;
     selectedClipPositions?: Map<string, number>;
+    draggedClipsSnapshot?: Array<{ id: string; initialStartTime: number }>;
   } | null>(null);
   const [dragOverTrackId, setDragOverTrackId] = useState<string | null>(null);
   const dragRafRef = useRef<number | null>(null);
@@ -754,6 +759,43 @@ export const Timeline: React.FC = () => {
 
         if (dragRafRef.current) cancelAnimationFrame(dragRafRef.current);
         dragRafRef.current = requestAnimationFrame(() => {
+          const snapshot = (draggingClip.draggedClipsSnapshot && draggingClip.draggedClipsSnapshot.length > 1)
+            ? draggingClip.draggedClipsSnapshot
+            : (draggingClip.selectedClipPositions && draggingClip.selectedClipPositions.size > 1)
+              ? Array.from(draggingClip.selectedClipPositions.entries()).map(([id, initialStartTime]) => ({ id, initialStartTime }))
+              : null;
+
+          // Multi-Clip Selection Drag: Rigid Group Clamping & Lockstep Translation
+          if (snapshot && snapshot.length > 1) {
+            // Rigid Group Clamping Math:
+            // 1. Identify the earliest startTime among all selected clips at drag start:
+            const groupMinStartTime = Math.min(...snapshot.map((c) => c.initialStartTime));
+
+            // 2. Convert horizontal pixel movement to time delta:
+            const rawTimeDelta = (clientX - draggingClip.initialMouseX) / zoom;
+
+            // 3. Enforce a single collective clamp across the entire selection:
+            const rigidClampedDelta = Math.max(-groupMinStartTime, rawTimeDelta);
+
+            // 4. Apply this exact identical rigidClampedDelta to every clip in the group:
+            // Effect: When the earliest clip hits 0.0s (rigidClampedDelta === -groupMinStartTime),
+            // all trailing clips freeze in their exact relative positions instantly, eliminating accordion/collapsing bugs.
+            const moves = snapshot.map((clip) => {
+              const nextStartTime = clip.initialStartTime + rigidClampedDelta;
+              return {
+                clipId: clip.id,
+                newStartSec: nextStartTime,
+              };
+            });
+
+            // Atomic Frame Dispatch:
+            // Dispatch updates using the existing batch mutation action in a single pass rather than looping individual clip updates.
+            // Restrict drag movement to the horizontal time axis (X axis only) during multi-selection dragging to prevent accidental vertical track hopping.
+            moveMultipleClips(moves);
+            return;
+          }
+
+          // Single-Clip Dragging: Untouched single-clip operations, snapping, and vertical track hopping
           const deltaX = clientX - draggingClip.initialMouseX;
           const deltaSec = deltaX / zoom;
           const rawStart = Math.max(0, draggingClip.initialStartSec + deltaSec);
@@ -761,7 +803,6 @@ export const Timeline: React.FC = () => {
           const clipObj = allClips.find((c) => c.id === draggingClip.id);
           const durSec = clipObj?.durationSeconds || 10;
           const newStart = calculateSnappedPosition(rawStart, durSec, draggingClip.id, zoom);
-          const snappedDeltaSec = newStart - draggingClip.initialStartSec;
 
           // Find track under cursor via elementFromPoint
           const element = document.elementFromPoint(clientX, clientY);
@@ -785,19 +826,7 @@ export const Timeline: React.FC = () => {
             }
           }
 
-          // If multiple clips are selected, move all in lockstep!
-          if (draggingClip.selectedClipPositions && draggingClip.selectedClipPositions.size > 1) {
-            const moves: Array<{ clipId: string; newStartSec: number }> = [];
-            draggingClip.selectedClipPositions.forEach((initSec, id) => {
-              moves.push({
-                clipId: id,
-                newStartSec: Math.max(0, initSec + snappedDeltaSec),
-              });
-            });
-            moveMultipleClips(moves);
-          } else {
-            moveClip(draggingClip.id, newStart, targetTrackId);
-          }
+          moveClip(draggingClip.id, newStart, targetTrackId);
         });
       }
     };
@@ -1673,17 +1702,25 @@ export const Timeline: React.FC = () => {
                     }
                     pushHistory();
 
-                    let activeIds = selectedClipIds;
-                    if (!selectedClipIds.includes(clipId)) {
-                      activeIds = [clipId];
+                    // Selection Completeness Guard:
+                    // Ensure the drag session captures ALL currently selected clip IDs without relying on stale closures:
+                    const activeSelection = Array.from(selectedClipIdsRef.current || selectedClipIds);
+                    const isMulti = activeSelection.includes(clipId) && activeSelection.length > 1;
+                    const targetIds = isMulti ? activeSelection : [clipId];
+                    if (!activeSelection.includes(clipId)) {
                       handleSelectClip(clipId);
                     }
 
+                    const currentTracks = useTimelineStore.getState().tracks;
+                    const latestClips = currentTracks.flatMap((t) => t.clips);
                     const clipPositions = new Map<string, number>();
-                    allClips.forEach((c) => {
-                      if (activeIds.includes(c.id)) {
-                        clipPositions.set(c.id, c.startPositionSeconds || 0);
-                      }
+                    const draggedClipsSnapshot: Array<{ id: string; initialStartTime: number }> = [];
+
+                    targetIds.forEach((id) => {
+                      const c = latestClips.find((item) => item.id === id);
+                      const s = c ? (c.startPositionSeconds ?? (c.startTimeMs ? c.startTimeMs / 1000 : 0)) : (id === clipId ? startSec : 0);
+                      clipPositions.set(id, s);
+                      draggedClipsSnapshot.push({ id, initialStartTime: s });
                     });
 
                     setDraggingClip({
@@ -1695,6 +1732,7 @@ export const Timeline: React.FC = () => {
                       currentTrackId: trackId,
                       mediaType,
                       selectedClipPositions: clipPositions,
+                      draggedClipsSnapshot,
                     });
                   }}
                   edgeDragMode={edgeDragMode}

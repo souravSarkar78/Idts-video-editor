@@ -42,6 +42,24 @@ pub fn probe_clip_telemetry(media_path: &str) -> TelemetryProbeResult {
     }
 }
 
+/// Fast header/footer binary scan for embedded IMU telemetry without spawning a second ffprobe process.
+pub fn probe_clip_telemetry_fast(media_path: &str) -> TelemetryProbeResult {
+    let path = Path::new(media_path);
+    if path.exists() {
+        if let Ok(res) = fast_binary_probe(path) {
+            if res.has_gyro {
+                return res;
+            }
+        }
+    }
+
+    TelemetryProbeResult {
+        has_gyro: false,
+        gyro_format: None,
+        manufacturer: None,
+    }
+}
+
 /// Fast scan of container MP4/MOV header and footer for telemetry atom markers
 fn fast_binary_probe(path: &Path) -> Result<TelemetryProbeResult, std::io::Error> {
     let mut file = File::open(path)?;

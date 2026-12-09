@@ -18,6 +18,68 @@ const fileFramesIndex = new Map<string, FrameIndexEntry[]>();
 // Poster thumbnail per file
 export const filePosterCache = new Map<string, string>();
 
+// Subscribers notified when cached frames or posters update for a given filePath
+const frameCacheListeners = new Map<string, Set<() => void>>();
+
+/**
+ * Resolves a raw disk path into a WebView2-loadable asset URL when running inside Tauri.
+ */
+export function resolveLocalAssetSrc(raw?: string | null): string | null {
+  if (!raw) return null;
+  if (
+    raw.startsWith('data:') ||
+    raw.startsWith('http:') ||
+    raw.startsWith('https:') ||
+    raw.startsWith('blob:') ||
+    raw.startsWith('asset:')
+  ) {
+    return raw;
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const internals = (window as any).__TAURI_INTERNALS__;
+      if (internals?.convertFileSrc) {
+        return internals.convertFileSrc(raw, 'asset');
+      }
+    } catch {}
+  }
+  return raw;
+}
+
+export function subscribeFrameCache(filePath: string, listener: () => void): () => void {
+  if (!filePath) return () => {};
+  let listeners = frameCacheListeners.get(filePath);
+  if (!listeners) {
+    listeners = new Set();
+    frameCacheListeners.set(filePath, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const current = frameCacheListeners.get(filePath);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) {
+      frameCacheListeners.delete(filePath);
+    }
+  };
+}
+
+function notifyFrameCache(filePath: string): void {
+  const listeners = frameCacheListeners.get(filePath);
+  if (!listeners) return;
+  listeners.forEach((cb) => {
+    try {
+      cb();
+    } catch {}
+  });
+}
+
+export function setFilePoster(filePath: string, posterUrl: string): void {
+  if (!filePath || !posterUrl) return;
+  filePosterCache.set(filePath, posterUrl);
+  notifyFrameCache(filePath);
+}
+
 /**
  * Purges frame and poster caches for a given file or all files
  */
@@ -72,6 +134,8 @@ export function setCachedFrame(filePath: string, timeSeconds: number, dataUrl: s
     index.push({ time: timeSeconds, dataUrl });
     index.sort((a, b) => a.time - b.time);
   }
+
+  notifyFrameCache(filePath);
 }
 
 /**
@@ -115,10 +179,10 @@ export function getNearestCachedFrame(
 }
 
 /**
- * Explicitly gets the default poster thumbnail for a file if available
+ * Explicitly gets the default poster thumbnail for a file if available, resolved for WebView2.
  */
 export function getFilePoster(filePath: string): string | null {
-  return filePosterCache.get(filePath) || null;
+  return resolveLocalAssetSrc(filePosterCache.get(filePath) || null);
 }
 
 /**

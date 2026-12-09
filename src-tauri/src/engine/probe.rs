@@ -10,9 +10,16 @@ use crate::models::ipc::ClipMetadata;
 use crate::engine::metadata::{find_ffprobe_executable, parse_fractional_fps};
 
 #[derive(Debug, Deserialize)]
+struct FFprobeStreamTags {
+    handler_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct FFprobeStreamEntry {
     codec_type: Option<String>,
     codec_name: Option<String>,
+    codec_tag_string: Option<String>,
+    tags: Option<FFprobeStreamTags>,
     width: Option<u32>,
     height: Option<u32>,
     r_frame_rate: Option<String>,
@@ -50,7 +57,7 @@ pub fn probe_clip_lightweight(file_path: &str) -> Result<ClipMetadata, String> {
         "-v",
         "error",
         "-show_entries",
-        "stream=codec_type,codec_name,width,height,duration,r_frame_rate,sample_rate,channels:format=duration,size:format_tags=creation_time,DATE,creation_time_utc",
+        "stream=codec_type,codec_name,codec_tag_string,width,height,duration,r_frame_rate,sample_rate,channels:stream_tags=handler_name:format=duration,size:format_tags=creation_time,DATE,creation_time_utc",
         "-of",
         "json",
         file_path,
@@ -146,6 +153,27 @@ pub fn probe_clip_lightweight(file_path: &str) -> Result<ClipMetadata, String> {
                             metadata.duration_seconds = dur;
                         }
                     }
+                }
+            }
+
+            if metadata.has_gyro_data != Some(true) {
+                let cname = s.codec_name.as_deref().unwrap_or("");
+                let ctag = s.codec_tag_string.as_deref().unwrap_or("");
+                let handler = s
+                    .tags
+                    .as_ref()
+                    .and_then(|t| t.handler_name.as_deref())
+                    .unwrap_or("");
+
+                if cname.contains("gpmd") || ctag.contains("gpmd") || handler.contains("GoPro") {
+                    metadata.has_gyro_data = Some(true);
+                    metadata.gyro_format = Some("GoPro GPMF".to_string());
+                } else if cname.contains("camm") || ctag.contains("camm") || handler.contains("DJI") {
+                    metadata.has_gyro_data = Some(true);
+                    metadata.gyro_format = Some("Camera Motion Metadata (camm)".to_string());
+                } else if cname.contains("rtmd") || ctag.contains("rtmd") || cname.contains("fdsc") {
+                    metadata.has_gyro_data = Some(true);
+                    metadata.gyro_format = Some("Sony Real-Time Metadata (rtmd)".to_string());
                 }
             }
         }

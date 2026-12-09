@@ -15,8 +15,8 @@ use std::path::Path;
 use thiserror::Error;
 
 use crate::models::ipc::{
-    ClipSyncOffset, MediaTrack, SyncCandidate, SyncPlacementMode, SyncRequest, SyncResult,
-    TrackSyncOffset,
+    ClipSyncOffset, MediaTrack, MediaType, SyncCandidate, SyncPlacementMode, SyncRequest,
+    SyncResult, TrackSyncOffset, TrackType,
 };
 
 /// Errors encountered during filename timestamp parsing and synchronization
@@ -226,6 +226,8 @@ pub enum TimestampPreset {
     Dji,
     /// Audio field recorders: `AUDIO_YYYYMMDD_HHMMSS` (e.g. `AUDIO_20261002_062615.wav`)
     Audio,
+    /// Wireless mic / transmitter audio: `TX01_MIC034_YYYYMMDD_HHMMSS` (e.g. `TX01_MIC034_20261209_193825_edit.wav`)
+    TxMic,
     /// Dashcams / Action cams: `REC_YYYYMMDD_HHMMSS` or `MOVIE_YYYYMMDD_HHMMSS`
     Dashcam,
     /// ISO-8601 formatted: `YYYY-MM-DD_HH-MM-SS` or `YYYY-MM-DD HH.MM.SS`
@@ -248,6 +250,9 @@ impl TimestampPreset {
             }
             TimestampPreset::Audio => {
                 r"AUDIO_(?P<year>\d{4})(?P<month>\d{2})(?P<day>\d{2})_(?P<hour>\d{2})(?P<minute>\d{2})(?P<second>\d{2})"
+            }
+            TimestampPreset::TxMic => {
+                r"(?:TX|RX)\d+(?:_MIC\d+)?_(?P<year>\d{4})(?P<month>\d{2})(?P<day>\d{2})_(?P<hour>\d{2})(?P<minute>\d{2})(?P<second>\d{2})"
             }
             TimestampPreset::Dashcam => {
                 r"(?:REC|MOVIE)_(?P<year>\d{4})(?P<month>\d{2})(?P<day>\d{2})_(?P<hour>\d{2})(?P<minute>\d{2})(?P<second>\d{2})"
@@ -373,6 +378,7 @@ impl FilenameTimestampParser {
             TimestampPreset::VidStandard,
             TimestampPreset::Dji,
             TimestampPreset::Audio,
+            TimestampPreset::TxMic,
             TimestampPreset::Dashcam,
             TimestampPreset::IsoLike,
             TimestampPreset::Compact,
@@ -390,7 +396,32 @@ impl FilenameTimestampParser {
     }
 }
 
-/// Converts a format template string with `{YYYY}`, `{MM}`, etc. into a regular expression
+/// Checks whether a user-provided pattern string uses template tokens like `{YYYY}` or `{#}`.
+fn is_template_pattern(pat: &str) -> bool {
+    const TOKENS: [&str; 13] = [
+        "{YYYY}", "{YY}", "{MM}", "{DD}", "{HH}", "{mm}", "{ss}",
+        "{SSS}", "{millis}", "{ms}", "{fff}", "{#}", "{*}",
+    ];
+    TOKENS.iter().any(|tok| pat.contains(tok))
+}
+
+/// Compiles an optional pattern (template, regex, or auto-detect).
+fn compile_pattern_parser(pattern: Option<&str>) -> Result<FilenameTimestampParser, SyncError> {
+    match pattern.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("auto") | Some("auto_detect") => {
+            FilenameTimestampParser::from_preset(TimestampPreset::AutoDetect)
+        }
+        Some(pat) => {
+            if is_template_pattern(pat) {
+                FilenameTimestampParser::from_template(pat)
+            } else {
+                FilenameTimestampParser::from_regex(pat)
+            }
+        }
+    }
+}
+
+/// Converts a format template string with `{YYYY}`, `{MM}`, `{#}`, `{*}`, etc. into a regular expression
 pub fn template_to_regex(template: &str) -> String {
     let mut result = String::new();
     let mut chars = template.chars().peekable();
@@ -417,11 +448,30 @@ pub fn template_to_regex(template: &str) -> String {
                 "SSS" | "millis" | "ms" | "fff" => {
                     result.push_str(r"(?P<millisecond>\d{1,3})")
                 }
+                "#" => result.push_str(r"\d+"),
+                "*" => result.push_str(r".*?"),
                 other => {
                     // Unknown token: escape literally
                     result.push_str(&regex::escape(&format!("{{{}}}", other)));
                 }
             }
+        } else if c == '\\' {
+            // Preserve common regex shorthand escapes like \d, \w, \s with optional quantifier
+            if let Some(&next_ch) = chars.peek() {
+                if matches!(next_ch, 'd' | 'D' | 'w' | 'W' | 's' | 'S') {
+                    chars.next();
+                    result.push('\\');
+                    result.push(next_ch);
+                    if let Some(&q) = chars.peek() {
+                        if matches!(q, '+' | '*' | '?') {
+                            chars.next();
+                            result.push(q);
+                        }
+                    }
+                    continue;
+                }
+            }
+            result.push_str(&regex::escape(&c.to_string()));
         } else {
             result.push_str(&regex::escape(&c.to_string()));
         }
@@ -734,15 +784,19 @@ pub fn sync_active_timeline_tracks(
         return Err(SyncError::EmptyClips);
     }
 
-    let parser = if let Some(pat) = &request.pattern {
-        if pat.contains('{') && pat.contains('}') {
-            FilenameTimestampParser::from_template(pat)?
-        } else {
-            FilenameTimestampParser::from_regex(pat)?
-        }
-    } else {
-        FilenameTimestampParser::from_preset(TimestampPreset::AutoDetect)?
-    };
+    let video_parser = compile_pattern_parser(
+        request
+            .video_pattern
+            .as_deref()
+            .or(request.pattern.as_deref()),
+    )?;
+    let audio_parser = compile_pattern_parser(
+        request
+            .audio_pattern
+            .as_deref()
+            .or(request.pattern.as_deref()),
+    )?;
+    let auto_parser = FilenameTimestampParser::from_preset(TimestampPreset::AutoDetect)?;
 
     #[allow(dead_code)]
     struct ClipAnalysis {
@@ -757,10 +811,20 @@ pub fn sync_active_timeline_tracks(
     let mut clip_analyses = Vec::new();
 
     for track in &request.tracks {
+        let track_is_audio = track.track_type == TrackType::Audio;
         for clip in &track.clips {
-            let parsed_opt = parser
+            let clip_is_audio = track_is_audio || clip.media_type == Some(MediaType::Audio);
+            let primary_parser = if clip_is_audio {
+                &audio_parser
+            } else {
+                &video_parser
+            };
+
+            let parsed_opt = primary_parser
                 .parse_path(&clip.file_path)
-                .or_else(|_| parser.parse(&clip.name))
+                .or_else(|_| primary_parser.parse(&clip.name))
+                .or_else(|_| auto_parser.parse_path(&clip.file_path))
+                .or_else(|_| auto_parser.parse(&clip.name))
                 .ok();
 
             if let Some(ts) = parsed_opt {
@@ -1166,5 +1230,70 @@ mod tests {
         assert_eq!(result.track_offsets.get("track-2"), Some(&0)); // Earliest anchored at 0 ms
         assert_eq!(result.track_offsets.get("track-1"), Some(&8000)); // +8,000 ms
         assert_eq!(result.reference_timestamp.as_deref(), Some("2026-10-02 06:26:15"));
+    }
+
+    #[test]
+    fn test_parse_tx_mic_audio_filename_and_template() {
+        let filename = "TX01_MIC034_20261209_193825_edit.wav";
+
+        let preset_ts = FilenameTimestampParser::from_preset(TimestampPreset::TxMic)
+            .unwrap()
+            .parse(filename)
+            .expect("TxMic preset should parse TX01_MIC034 filename");
+        assert_eq!(preset_ts.format_standard(), "2026-12-09 19:38:25");
+
+        let auto_ts = FilenameTimestampParser::auto_detect(filename)
+            .expect("auto_detect should parse TX01_MIC034 filename");
+        assert_eq!(auto_ts.format_standard(), "2026-12-09 19:38:25");
+
+        let tpl_ts = FilenameTimestampParser::from_template("TX{#}_MIC{#}_{YYYY}{MM}{DD}_{HH}{mm}{ss}")
+            .unwrap()
+            .parse(filename)
+            .expect("template with {#} should parse TX01_MIC034 filename");
+        assert_eq!(tpl_ts.format_standard(), "2026-12-09 19:38:25");
+    }
+
+    #[test]
+    fn test_sync_active_timeline_with_separate_video_and_audio_patterns() {
+        let mut track_v = MediaTrack::new("track-v", "Video 1", TrackType::Video);
+        track_v.clips.push(Clip::new(
+            "clip-v",
+            "track-v",
+            "D:\\Camera\\VID_20261209_193830_10_071.mp4",
+            0,
+            30000,
+        ));
+
+        let mut track_a = MediaTrack::new("track-a", "Audio 1", TrackType::Audio);
+        let mut audio_clip = Clip::new(
+            "clip-a",
+            "track-a",
+            "D:\\Audio\\TX01_MIC034_20261209_193825_edit.wav",
+            0,
+            40000,
+        );
+        audio_clip.media_type = Some(MediaType::Audio);
+        track_a.clips.push(audio_clip);
+
+        let request = SyncRequest {
+            mode: crate::models::ipc::SyncMode::Filename,
+            pattern: None,
+            video_pattern: Some("VID_{YYYY}{MM}{DD}_{HH}{mm}{ss}".to_string()),
+            audio_pattern: Some("TX{#}_MIC{#}_{YYYY}{MM}{DD}_{HH}{mm}{ss}".to_string()),
+            tracks: vec![track_v, track_a],
+            reference_track_id: None,
+            track_ids: None,
+            placement_mode: Some(SyncPlacementMode::Compact),
+            max_gap_seconds: Some(1.0),
+            camera_offsets: None,
+        };
+
+        let offsets = sync_active_timeline_tracks(&request).expect("sync video and audio");
+        let audio_off = offsets.iter().find(|o| o.track_id == "track-a").unwrap();
+        let video_off = offsets.iter().find(|o| o.track_id == "track-v").unwrap();
+
+        // Audio started at 19:38:25 (anchor 0 ms); Video started at 19:38:30 (+5000 ms)
+        assert_eq!(audio_off.offset_ms, 0);
+        assert_eq!(video_off.offset_ms, 5000);
     }
 }

@@ -17,16 +17,23 @@ import {
   ChevronDown,
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
-import { useTimelineStore } from '../../store/timelineStore';
+import { useTimelineStore, parseFilenameToEpoch } from '../../store/timelineStore';
 import { SyncMode, SyncCandidate, CameraTimeOffset } from '../../types/ipc';
 import { formatDeltaSeconds } from '../../utils/timecode';
 
-const PRESETS = [
+const VIDEO_PRESETS = [
   { label: 'Standard Video (VID_YYYYMMDD_HHMMSS)', pattern: 'VID_{YYYY}{MM}{DD}_{HH}{mm}{ss}' },
   { label: 'DJI Action / Drone (DJI_YYYYMMDD_HHMMSS)', pattern: 'DJI_{YYYY}{MM}{DD}_{HH}{mm}{ss}' },
-  { label: 'Audio Recorder (AUDIO_YYYYMMDD_HHMMSS)', pattern: 'AUDIO_{YYYY}{MM}{DD}_{HH}{mm}{ss}' },
+  { label: 'GoPro Hero (GH01_YYYYMMDD_HHMMSS)', pattern: 'GH{#}_{YYYY}{MM}{DD}_{HH}{mm}{ss}' },
   { label: 'Studio ISO (REC_YYYY-MM-DD_HH.mm.ss)', pattern: 'REC_{YYYY}-{MM}-{DD}_{HH}.{mm}.{ss}' },
-  { label: 'GoPro Hero (GH01_YYYYMMDD_HHMMSS)', pattern: 'GH\\d+_{YYYY}{MM}{DD}_{HH}{mm}{ss}' },
+  { label: 'Auto-Detect Any Video Format', pattern: 'auto' },
+];
+
+const AUDIO_PRESETS = [
+  { label: 'Wireless Mic / TX (TX01_MIC034_YYYYMMDD_HHMMSS)', pattern: 'TX{#}_MIC{#}_{YYYY}{MM}{DD}_{HH}{mm}{ss}' },
+  { label: 'Audio Recorder (AUDIO_YYYYMMDD_HHMMSS)', pattern: 'AUDIO_{YYYY}{MM}{DD}_{HH}{mm}{ss}' },
+  { label: 'Studio ISO Audio (REC_YYYY-MM-DD_HH.mm.ss)', pattern: 'REC_{YYYY}-{MM}-{DD}_{HH}.{mm}.{ss}' },
+  { label: 'Auto-Detect Any Audio Format', pattern: 'auto' },
 ];
 
 interface TimeOffsetInputProps {
@@ -182,6 +189,10 @@ export const SyncModal: React.FC = () => {
     setSyncGapCushionSec,
     syncMasterTrackId,
     setSyncMasterTrackId,
+    videoSyncPattern,
+    audioSyncPattern,
+    setVideoSyncPattern,
+    setAudioSyncPattern,
     cameraOffsets,
     setCameraOffset,
     applyManualCameraOffset,
@@ -202,6 +213,10 @@ export const SyncModal: React.FC = () => {
       setSyncGapCushionSec: state.setSyncGapCushionSec,
       syncMasterTrackId: state.syncMasterTrackId,
       setSyncMasterTrackId: state.setSyncMasterTrackId,
+      videoSyncPattern: state.videoSyncPattern,
+      audioSyncPattern: state.audioSyncPattern,
+      setVideoSyncPattern: state.setVideoSyncPattern,
+      setAudioSyncPattern: state.setAudioSyncPattern,
       cameraOffsets: state.cameraOffsets,
       setCameraOffset: state.setCameraOffset,
       applyManualCameraOffset: state.applyManualCameraOffset,
@@ -214,11 +229,19 @@ export const SyncModal: React.FC = () => {
   );
 
   const [activeMode, setActiveMode] = useState<SyncMode | 'camera_offsets'>(syncModalTab || 'filename');
-  const [selectedPreset, setSelectedPreset] = useState(PRESETS[0].pattern);
-  const [customPattern, setCustomPattern] = useState('VID_{YYYY}{MM}{DD}_{HH}{mm}{ss}');
+  const [videoPattern, setVideoPattern] = useState(videoSyncPattern || VIDEO_PRESETS[0].pattern);
+  const [audioPattern, setAudioPattern] = useState(audioSyncPattern || AUDIO_PRESETS[0].pattern);
   const [referenceTrackId, setReferenceTrackId] = useState<string>(syncMasterTrackId || tracks[0]?.id || '');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [feedbackToast, setFeedbackToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (videoSyncPattern) setVideoPattern(videoSyncPattern);
+  }, [videoSyncPattern]);
+
+  useEffect(() => {
+    if (audioSyncPattern) setAudioPattern(audioSyncPattern);
+  }, [audioSyncPattern]);
 
   // Sync tab with store when opened from external triggers (e.g. Timeline ± Offset button)
   useEffect(() => {
@@ -328,30 +351,53 @@ export const SyncModal: React.FC = () => {
   const syncCandidates: SyncCandidate[] = useMemo(() => {
     if (!tracks.length) return [];
 
-    const extractTimestamp = (filename: string, creationTime?: string): { date: Date | null; raw: string } => {
+    const extractTimestamp = (
+      filename: string,
+      filePath: string,
+      isAudio: boolean,
+      creationTime?: string
+    ): { epochMs: number | null; raw: string } => {
       if (activeMode === 'metadata' && creationTime) {
         const d = new Date(creationTime);
-        return { date: isNaN(d.getTime()) ? null : d, raw: creationTime };
+        return { epochMs: isNaN(d.getTime()) ? null : d.getTime(), raw: creationTime };
       }
 
-      const match = filename.match(/(\d{4})[-_]?(\d{2})[-_]?(\d{2})[-_]?(\d{2})[.:_-]?(\d{2})[.:_-]?(\d{2})/);
-      if (match) {
-        const [, year, month, day, hour, min, sec] = match;
-        const iso = `${year}-${month}-${day}T${hour}:${min}:${sec}Z`;
-        const d = new Date(iso);
-        return { date: isNaN(d.getTime()) ? null : d, raw: `${year}-${month}-${day} ${hour}:${min}:${sec}` };
+      const pat = isAudio ? audioPattern : videoPattern;
+      const epoch =
+        parseFilenameToEpoch(filename, pat) ?? parseFilenameToEpoch(filePath, pat);
+      if (epoch !== null) {
+        const d = new Date(epoch);
+        const pad = (n: number) => String(n).padStart(2, '0');
+        const formatted = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+        return { epochMs: epoch, raw: formatted };
       }
 
-      return { date: null, raw: 'Timestamp not found' };
+      return { epochMs: null, raw: 'Timestamp not found' };
     };
 
-    const refTrack = masterTrack;
-    const refClip = refTrack?.clips[0];
-    const refParsed = refClip
-      ? extractTimestamp(refClip.name, refClip.metadata?.creationTime)
-      : { date: new Date('2026-10-02T06:26:15Z'), raw: '2026-10-02 06:26:15' };
+    // First pass: find the earliest detected timestamp across all tracks (matches backend anchor logic)
+    let earliestEpochMs: number | null = null;
+    const parsedCache = new Map<string, { epochMs: number | null; raw: string }>();
 
-    const refTimeMs = refParsed.date?.getTime() || 0;
+    tracks.forEach((track) => {
+      const trackIsAudio = (track.trackType || track.type) === 'audio';
+      track.clips.forEach((clip) => {
+        const isAudioClip = trackIsAudio || clip.mediaType === 'audio';
+        const parsed = extractTimestamp(
+          clip.name,
+          clip.filePath,
+          isAudioClip,
+          clip.metadata?.creationTime
+        );
+        parsedCache.set(clip.id, parsed);
+        if (parsed.epochMs !== null) {
+          if (earliestEpochMs === null || parsed.epochMs < earliestEpochMs) {
+            earliestEpochMs = parsed.epochMs;
+          }
+        }
+      });
+    });
+
     const candidates: SyncCandidate[] = [];
 
     tracks.forEach((track) => {
@@ -373,7 +419,7 @@ export const SyncModal: React.FC = () => {
       }
 
       track.clips.forEach((clip, cIdx) => {
-        const isRef = isRefTrack && cIdx === 0;
+        let isRef = isRefTrack && cIdx === 0;
         let offsetSec = 0;
         let confidence = 1.0;
         let parsedStr = '';
@@ -389,15 +435,17 @@ export const SyncModal: React.FC = () => {
             parsedStr = 'Correlated (+08.00s)';
           }
         } else {
-          const parsed = extractTimestamp(clip.name, clip.metadata?.creationTime);
+          const parsed = parsedCache.get(clip.id) || { epochMs: null, raw: 'Timestamp not found' };
           parsedStr = parsed.raw;
 
-          if (parsed.date && refTimeMs > 0) {
-            const deltaMs = parsed.date.getTime() - refTimeMs;
+          if (parsed.epochMs !== null && earliestEpochMs !== null) {
+            const deltaMs = parsed.epochMs - earliestEpochMs;
             offsetSec = Math.max(0, deltaMs / 1000);
+            isRef = deltaMs === 0;
           } else {
             offsetSec = 0;
             confidence = 0.5;
+            isRef = false;
           }
         }
 
@@ -416,12 +464,14 @@ export const SyncModal: React.FC = () => {
     });
 
     return candidates;
-  }, [tracks, effectiveRefId, masterTrack, activeMode]);
+  }, [tracks, effectiveRefId, activeMode, videoPattern, audioPattern]);
 
   const handleApplySync = async () => {
     setIsAnalyzing(true);
     setSyncPlacementMode(localPlacementMode);
     setSyncGapCushionSec(localGapCushion);
+    setVideoSyncPattern(videoPattern);
+    setAudioSyncPattern(audioPattern);
 
     if (activeMode === 'waveform') {
       const refId = effectiveRefId;
@@ -433,7 +483,7 @@ export const SyncModal: React.FC = () => {
         }
       }
     } else {
-      await executeTauriSync(customPattern);
+      await executeTauriSync({ videoPattern, audioPattern });
     }
 
     setIsAnalyzing(false);
@@ -531,30 +581,82 @@ export const SyncModal: React.FC = () => {
           {activeMode !== 'camera_offsets' && (
             <div className="p-5 bg-[#14161B]/60 space-y-4">
               {activeMode === 'filename' && (
-                <div className="space-y-3">
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-[11px] font-semibold text-[#8A92A6] uppercase tracking-wider mb-1.5">
-                        Pattern Presets
-                      </label>
+                <div className="space-y-3.5">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {/* Video Camera Pattern Card */}
+                    <div className="p-3 rounded-lg bg-[#0D0E11] border border-[#222630] space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold text-[#38BDF8] uppercase tracking-wider flex items-center gap-1.5">
+                          <Camera size={12} />
+                          <span>Video Camera Pattern</span>
+                        </span>
+                      </div>
                       <select
-                        value={selectedPreset}
+                        value={VIDEO_PRESETS.some((p) => p.pattern === videoPattern) ? videoPattern : '__custom__'}
                         onChange={(e) => {
-                          setSelectedPreset(e.target.value);
-                          setCustomPattern(e.target.value);
+                          if (e.target.value !== '__custom__') {
+                            setVideoPattern(e.target.value);
+                          }
                         }}
-                        className="w-full bg-[#0D0E11] border border-[#222630] rounded px-3 py-1.5 text-xs text-[#F0F3F8] focus:border-[#38BDF8] focus:outline-none"
+                        className="w-full bg-[#14161B] border border-[#222630] rounded px-2.5 py-1.5 text-xs text-[#F0F3F8] focus:border-[#38BDF8] focus:outline-none"
                       >
-                        {PRESETS.map((p) => (
+                        {VIDEO_PRESETS.map((p) => (
                           <option key={p.pattern} value={p.pattern}>
                             {p.label}
                           </option>
                         ))}
+                        {!VIDEO_PRESETS.some((p) => p.pattern === videoPattern) && (
+                          <option value="__custom__">Custom Video Pattern</option>
+                        )}
                       </select>
+                      <input
+                        type="text"
+                        value={videoPattern}
+                        onChange={(e) => setVideoPattern(e.target.value)}
+                        placeholder="e.g. VID_{YYYY}{MM}{DD}_{HH}{mm}{ss}"
+                        className="w-full bg-[#14161B] border border-[#222630] rounded px-2.5 py-1.5 text-xs font-mono text-[#38BDF8] focus:border-[#38BDF8] focus:outline-none"
+                      />
                     </div>
 
+                    {/* Audio Recorder / Mic Pattern Card */}
+                    <div className="p-3 rounded-lg bg-[#0D0E11] border border-[#222630] space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold text-[#F59E0B] uppercase tracking-wider flex items-center gap-1.5">
+                          <Waves size={12} />
+                          <span>Audio Recorder / Mic Pattern</span>
+                        </span>
+                      </div>
+                      <select
+                        value={AUDIO_PRESETS.some((p) => p.pattern === audioPattern) ? audioPattern : '__custom__'}
+                        onChange={(e) => {
+                          if (e.target.value !== '__custom__') {
+                            setAudioPattern(e.target.value);
+                          }
+                        }}
+                        className="w-full bg-[#14161B] border border-[#222630] rounded px-2.5 py-1.5 text-xs text-[#F0F3F8] focus:border-[#F59E0B] focus:outline-none"
+                      >
+                        {AUDIO_PRESETS.map((p) => (
+                          <option key={p.pattern} value={p.pattern}>
+                            {p.label}
+                          </option>
+                        ))}
+                        {!AUDIO_PRESETS.some((p) => p.pattern === audioPattern) && (
+                          <option value="__custom__">Custom Audio Pattern</option>
+                        )}
+                      </select>
+                      <input
+                        type="text"
+                        value={audioPattern}
+                        onChange={(e) => setAudioPattern(e.target.value)}
+                        placeholder="e.g. TX{#}_MIC{#}_{YYYY}{MM}{DD}_{HH}{mm}{ss}"
+                        className="w-full bg-[#14161B] border border-[#222630] rounded px-2.5 py-1.5 text-xs font-mono text-[#F59E0B] focus:border-[#F59E0B] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-center">
                     <div>
-                      <label className="block text-[11px] font-semibold text-[#8A92A6] uppercase tracking-wider mb-1.5">
+                      <label className="block text-[11px] font-semibold text-[#8A92A6] uppercase tracking-wider mb-1">
                         Master Anchor Track
                       </label>
                       <select
@@ -569,21 +671,14 @@ export const SyncModal: React.FC = () => {
                         ))}
                       </select>
                     </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] font-semibold text-[#8A92A6] uppercase tracking-wider mb-1.5 flex items-center justify-between">
-                      <span>Custom Timestamp Extraction Pattern</span>
-                      <span className="text-[10px] text-[#38BDF8] font-mono lowercase">
-                        tokens: &#123;YYYY&#125; &#123;MM&#125; &#123;DD&#125; &#123;HH&#125; &#123;mm&#125; &#123;ss&#125;
-                      </span>
-                    </label>
-                    <input
-                      type="text"
-                      value={customPattern}
-                      onChange={(e) => setCustomPattern(e.target.value)}
-                      className="w-full bg-[#0D0E11] border border-[#222630] rounded px-3 py-1.5 text-xs font-mono text-[#38BDF8] focus:border-[#38BDF8] focus:outline-none"
-                    />
+                    <div className="text-[10px] text-[#8A92A6] font-mono bg-[#0D0E11] border border-[#222630] rounded px-3 py-2 leading-relaxed">
+                      Tokens:{' '}
+                      <span className="text-[#38BDF8]">
+                        &#123;YYYY&#125; &#123;MM&#125; &#123;DD&#125; &#123;HH&#125; &#123;mm&#125; &#123;ss&#125;
+                      </span>{' '}
+                      | Wildcards: <span className="text-[#F59E0B]">&#123;#&#125;</span> (digits),{' '}
+                      <span className="text-[#F59E0B]">&#123;*&#125;</span> (any)
+                    </div>
                   </div>
                 </div>
               )}

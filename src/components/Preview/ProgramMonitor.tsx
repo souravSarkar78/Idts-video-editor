@@ -470,9 +470,7 @@ export const ProgramMonitor: React.FC = () => {
     (t) =>
       (t.trackType === 'video' || t.type === 'video') &&
       t.visible !== false &&
-      t.isVisible !== false &&
-      !t.muted &&
-      !t.isMuted
+      t.isVisible !== false
   );
 
   // Fast helper to determine the topmost visible video clip at any given timeline second
@@ -566,7 +564,7 @@ export const ProgramMonitor: React.FC = () => {
     // 2. Check for overlapping clips on the same track (automatic overlap crossfade)
     for (const track of (tracks || [])) {
       if (track.trackType !== 'video' && track.type !== 'video') continue;
-      if (track.visible === false || track.isVisible === false || track.muted || track.isMuted) continue;
+      if (track.visible === false || track.isVisible === false) continue;
       if (!track.clips || track.clips.length < 2) continue;
 
       for (let i = 0; i < track.clips.length - 1; i++) {

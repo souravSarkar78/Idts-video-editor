@@ -124,7 +124,9 @@ pub fn start_background_waveform_stream(
 
     // 2. Deduplicate: if an extraction is already active for this path, do not spawn another
     {
-        let mut active = get_active_extractions().lock().unwrap();
+        let mut active = get_active_extractions()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if active.contains(&file_path) {
             return;
         }

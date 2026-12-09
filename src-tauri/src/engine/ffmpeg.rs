@@ -542,11 +542,11 @@ pub fn execute_export<R: Runtime>(
     let mut input_idx = 0;
 
     for track in tracks {
-        if track.muted {
+        let is_video_track = track.track_type == TrackType::Video;
+        // Muting an audio-only track produces no streams, whereas muting a video track keeps its video and silences audio.
+        if track.muted && !is_video_track {
             continue;
         }
-
-        let is_video_track = track.track_type == TrackType::Video;
 
         for clip in &track.clips {
             let start_sec = clip.start_position_seconds.unwrap_or(clip.start_time_ms as f64 / 1000.0);
@@ -568,7 +568,7 @@ pub fn execute_export<R: Runtime>(
                 _ => is_video_track,
             };
 
-            let has_audio = if is_adj {
+            let has_audio = if is_adj || track.muted {
                 false
             } else {
                 match clip.media_type {
@@ -577,6 +577,10 @@ pub fn execute_export<R: Runtime>(
                     _ => true,
                 }
             };
+
+            if !is_video && !has_audio {
+                continue;
+            }
 
             let b = clip.color.as_ref().map(|c| c.brightness).or(clip.brightness);
             let c = clip.color.as_ref().map(|c| c.contrast).or(clip.contrast);

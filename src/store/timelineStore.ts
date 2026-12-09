@@ -55,7 +55,7 @@ import {
   CameraTimeOffset,
 } from '../types/ipc';
 import { loadAudioBuffer, unlockAudioContext, purgeAudioBufferCache } from '../utils/audioMastering';
-import { filePosterCache, purgeFileFrameCaches } from '../utils/frameCacheService';
+import { setFilePoster, purgeFileFrameCaches } from '../utils/frameCacheService';
 import { BUILT_IN_FILTER_CATEGORIES, BUILT_IN_FILTER_PRESETS } from '../components/Filters/defaultPresets';
 
 export function computeCameraOffsetSeconds(offset: {
@@ -268,6 +268,15 @@ export interface TimelineSnapshot {
 }
 
 export const isTauri = typeof window !== 'undefined' && Boolean((window as any).__TAURI_INTERNALS__);
+
+let ingestListenerPromise: Promise<void> | null = null;
+let waveformListenerPromise: Promise<void> | null = null;
+let proxyListenerPromise: Promise<void> | null = null;
+let stabilizationListenerPromise: Promise<void> | null = null;
+
+function normalizeMediaPath(p?: string): string {
+  return p ? p.replace(/\\/g, '/').toLowerCase() : '';
+}
 
 let activeRecordingSession: {
   stream: MediaStream;
@@ -697,14 +706,24 @@ export interface TimelineState {
   // Track-Level Multi-Sync Action & Placement Settings
   syncPlacementMode: 'compact' | 'absolute' | 'capped';
   syncGapCushionSec: number;
+  videoSyncPattern: string;
+  audioSyncPattern: string;
   setSyncPlacementMode: (mode: 'compact' | 'absolute' | 'capped') => void;
   setSyncGapCushionSec: (sec: number) => void;
+  setVideoSyncPattern: (pattern: string) => void;
+  setAudioSyncPattern: (pattern: string) => void;
   syncAllTracks: (options?: {
     pattern?: string;
+    videoPattern?: string;
+    audioPattern?: string;
     placementMode?: 'compact' | 'absolute' | 'capped';
     gapCushionSec?: number;
   } | string) => { success: boolean; message: string; count: number };
-  executeTauriSync: (customPattern?: string) => Promise<{ success: boolean; message: string; count: number }>;
+  executeTauriSync: (options?: string | {
+    pattern?: string;
+    videoPattern?: string;
+    audioPattern?: string;
+  }) => Promise<{ success: boolean; message: string; count: number }>;
   applySyncResults: (candidates: SyncCandidate[]) => void;
   setSyncModalOpen: (open: boolean) => void;
   syncModalTab: 'filename' | 'waveform' | 'metadata' | 'camera_offsets';
@@ -1009,43 +1028,58 @@ const INITIAL_TRACKS: MediaTrack[] = [
 ];
 
 /**
- * Parses camera filename into Unix timestamp in milliseconds.
+ * Parses camera/audio filename into Unix timestamp in milliseconds.
  * Mirrors `src-tauri/src/sync/filename.rs` logic.
  */
-function parseFilenameToEpoch(filename: string, customPattern?: string): number | null {
+export function parseFilenameToEpoch(filename: string, customPattern?: string): number | null {
   const baseName = filename.split(/[\\/]/).pop() || filename;
+  const trimmedPattern = customPattern?.trim();
 
-  // Custom regex or template if provided
-  if (customPattern) {
+  // Custom regex or template if provided (unless explicitly set to auto)
+  if (trimmedPattern && trimmedPattern !== 'auto' && trimmedPattern !== 'auto_detect') {
     try {
-      let regexStr = customPattern;
-      if (customPattern.includes('{') && customPattern.includes('}')) {
-        regexStr = customPattern
+      const hasTemplateTokens = /\{(YYYY|YY|MM|DD|HH|mm|ss|SSS|millis|ms|fff|#|\\*)\}/.test(trimmedPattern);
+      let regexStr = trimmedPattern;
+      if (hasTemplateTokens) {
+        regexStr = trimmedPattern
+          .replace(/[.+?^$()|[\]\\]/g, (m) => (m === '\\' ? '\\' : `\\${m}`))
+          .replace(/\\d\+/g, '\\d+')
           .replace(/\{YYYY\}/g, '(?<year>\\d{4})')
+          .replace(/\{YY\}/g, '(?<short_year>\\d{2})')
           .replace(/\{MM\}/g, '(?<month>\\d{2})')
           .replace(/\{DD\}/g, '(?<day>\\d{2})')
           .replace(/\{HH\}/g, '(?<hour>\\d{2})')
           .replace(/\{mm\}/g, '(?<minute>\\d{2})')
           .replace(/\{ss\}/g, '(?<second>\\d{2})')
-          .replace(/\{SSS\}/g, '(?<millis>\\d{3})');
+          .replace(/\{(SSS|millis|ms|fff)\}/g, '(?<millis>\\d{1,3})')
+          .replace(/\{#\}/g, '\\d+')
+          .replace(/\{\*\}/g, '.*?');
       }
       const reg = new RegExp(regexStr);
       const match = reg.exec(baseName);
-      if (match && match.groups) {
-        const { year, month, day, hour, minute, second, millis } = match.groups;
-        if (year && month && day && hour && minute && second) {
+      if (match) {
+        const g = match.groups;
+        const yearStr = g?.year || (g?.short_year ? String(2000 + parseInt(g.short_year, 10)) : undefined) || match[1];
+        const monthStr = g?.month || match[2];
+        const dayStr = g?.day || match[3];
+        const hourStr = g?.hour || match[4];
+        const minStr = g?.minute || g?.min || match[5];
+        const secStr = g?.second || g?.sec || match[6];
+        const msStr = g?.millis || g?.millisecond || g?.ms || match[7];
+        if (yearStr && monthStr && dayStr && hourStr && minStr && secStr) {
+          const y = parseInt(yearStr, 10);
           const dt = new Date(
             Date.UTC(
-              parseInt(year, 10),
-              parseInt(month, 10) - 1,
-              parseInt(day, 10),
-              parseInt(hour, 10),
-              parseInt(minute, 10),
-              parseInt(second, 10),
-              millis ? parseInt(millis, 10) : 0
+              y < 100 ? 2000 + y : y,
+              parseInt(monthStr, 10) - 1,
+              parseInt(dayStr, 10),
+              parseInt(hourStr, 10),
+              parseInt(minStr, 10),
+              parseInt(secStr, 10),
+              msStr ? parseInt(msStr, 10) : 0
             )
           );
-          return dt.getTime();
+          if (!isNaN(dt.getTime())) return dt.getTime();
         }
       }
     } catch {
@@ -1101,8 +1135,40 @@ function parseFilenameToEpoch(filename: string, customPattern?: string): number 
     ).getTime();
   }
 
-  // Preset 4: Generic YYYYMMDD_HHMMSS anywhere in filename
-  const genericMatch = /(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})/.exec(baseName);
+  // Preset 4: Wireless Mic / TX audio (e.g. TX01_MIC034_20261209_193825_edit.wav)
+  const txMicMatch = /(?:TX|RX)\d+(?:_MIC\d+)?_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})/.exec(baseName);
+  if (txMicMatch) {
+    const [, y, m, d, h, min, s] = txMicMatch;
+    return new Date(
+      Date.UTC(
+        parseInt(y, 10),
+        parseInt(m, 10) - 1,
+        parseInt(d, 10),
+        parseInt(h, 10),
+        parseInt(min, 10),
+        parseInt(s, 10)
+      )
+    ).getTime();
+  }
+
+  // Preset 5: ISO-like YYYY-MM-DD_HH-MM-SS
+  const isoMatch = /(\d{4})-(\d{2})-(\d{2})[T_\s](\d{2})[-.:](\d{2})[-.:](\d{2})/.exec(baseName);
+  if (isoMatch) {
+    const [, y, m, d, h, min, s] = isoMatch;
+    return new Date(
+      Date.UTC(
+        parseInt(y, 10),
+        parseInt(m, 10) - 1,
+        parseInt(d, 10),
+        parseInt(h, 10),
+        parseInt(min, 10),
+        parseInt(s, 10)
+      )
+    ).getTime();
+  }
+
+  // Preset 6: Generic YYYYMMDD_HHMMSS anywhere in filename
+  const genericMatch = /(20\d{2})(\d{2})(\d{2})[-_](\d{2})(\d{2})(\d{2})/.exec(baseName);
   if (genericMatch) {
     const [, y, m, d, h, min, s] = genericMatch;
     return new Date(
@@ -1117,7 +1183,7 @@ function parseFilenameToEpoch(filename: string, customPattern?: string): number 
     ).getTime();
   }
 
-    return null;
+  return null;
 }
 
 /**
@@ -1292,6 +1358,8 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
   lastSyncMessage: null,
   syncPlacementMode: 'compact',
   syncGapCushionSec: 1.0,
+  videoSyncPattern: 'VID_{YYYY}{MM}{DD}_{HH}{mm}{ss}',
+  audioSyncPattern: 'TX{#}_MIC{#}_{YYYY}{MM}{DD}_{HH}{mm}{ss}',
   syncModalTab: 'filename',
   syncMasterTrackId: null,
   cameraOffsets: {},
@@ -1945,6 +2013,8 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
 
   setSyncPlacementMode: (syncPlacementMode) => set({ syncPlacementMode }),
   setSyncGapCushionSec: (syncGapCushionSec) => set({ syncGapCushionSec }),
+  setVideoSyncPattern: (videoSyncPattern) => set({ videoSyncPattern }),
+  setAudioSyncPattern: (audioSyncPattern) => set({ audioSyncPattern }),
   setSyncModalTab: (syncModalTab) => set({ syncModalTab }),
   setSyncMasterTrackId: (syncMasterTrackId) => set({ syncMasterTrackId }),
 
@@ -2062,122 +2132,138 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
   ingestStatusMessage: '',
 
   initIngestEventListener: () => {
-    if (!isTauri) return;
-    import('@tauri-apps/api/event').then(({ listen }) => {
-      listen<ImportProgressPayload>('import-progress', (event) => {
-        const payload = event.payload;
-        if (!payload) return;
+    if (!isTauri || ingestListenerPromise) return;
+    ingestListenerPromise = import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen<ImportProgressPayload>('import-progress', (event) => {
+          const payload = event.payload;
+          if (!payload) return;
 
-        const { mediaId, filePath, total, current, status, metadata } = payload;
-        const state = get();
+          const { mediaId, filePath, total, current, status, metadata } = payload;
+          const state = get();
+          const normIncoming = normalizeMediaPath(filePath);
 
-        const isDone = current >= total && (status === 'ready' || status === 'failed' || status === 'cancelled');
+          const existingAssets = state.assets;
+          const targetIndex = existingAssets.findIndex(
+            (a) =>
+              a.id === mediaId ||
+              a.filePath === filePath ||
+              (normIncoming !== '' && normalizeMediaPath(a.filePath) === normIncoming)
+          );
 
-        const existingAssets = state.assets;
-        const targetIndex = existingAssets.findIndex((a) => a.id === mediaId || a.filePath === filePath);
-
-        if (targetIndex !== -1) {
           const updatedAssets = [...existingAssets];
-          const prev = updatedAssets[targetIndex];
-
-          let updatedAsset = prev;
-          if (status === 'ready' && metadata) {
-            const dur = metadata.durationSeconds > 0 ? metadata.durationSeconds : prev.durationSeconds;
-            const thumb = metadata.thumbnailDataUrl || prev.thumbnailUrl;
-            if (thumb) {
-              filePosterCache.set(filePath, thumb);
+          if (targetIndex !== -1) {
+            const prev = updatedAssets[targetIndex];
+            let updatedAsset = prev;
+            if (status === 'ready' && metadata) {
+              const dur = metadata.durationSeconds > 0 ? metadata.durationSeconds : prev.durationSeconds;
+              const thumb = metadata.thumbnailDataUrl || prev.thumbnailUrl;
+              if (thumb) {
+                setFilePoster(prev.filePath || filePath, thumb);
+              }
+              updatedAsset = {
+                ...prev,
+                durationSeconds: dur,
+                durationMs: Math.round(dur * 1000),
+                width: metadata.width ?? prev.width,
+                height: metadata.height ?? prev.height,
+                framerate: metadata.framerate ?? prev.framerate,
+                sampleRate: metadata.sampleRate ?? prev.sampleRate,
+                fileSizeBytes: metadata.fileSizeBytes ?? prev.fileSizeBytes,
+                thumbnailUrl: thumb,
+                hasGyroData: metadata.hasGyroData ?? prev.hasGyroData,
+                gyroFormat: metadata.gyroFormat ?? prev.gyroFormat,
+                isPendingIngest: false,
+                ingestStatus: 'ready',
+              };
+            } else if (status === 'failed' || status === 'cancelled') {
+              updatedAsset = {
+                ...prev,
+                isPendingIngest: false,
+                ingestStatus: status,
+              };
+            } else {
+              updatedAsset = {
+                ...prev,
+                isPendingIngest: true,
+                ingestStatus: status,
+              };
             }
-            updatedAsset = {
-              ...prev,
-              durationSeconds: dur,
-              durationMs: Math.round(dur * 1000),
-              width: metadata.width ?? prev.width,
-              height: metadata.height ?? prev.height,
-              framerate: metadata.framerate ?? prev.framerate,
-              sampleRate: metadata.sampleRate ?? prev.sampleRate,
-              fileSizeBytes: metadata.fileSizeBytes ?? prev.fileSizeBytes,
-              thumbnailUrl: thumb,
-              hasGyroData: metadata.hasGyroData ?? prev.hasGyroData,
-              gyroFormat: metadata.gyroFormat ?? prev.gyroFormat,
-              isPendingIngest: false,
-              ingestStatus: 'ready',
-            };
-          } else if (status === 'failed' || status === 'cancelled') {
-            updatedAsset = {
-              ...prev,
-              isPendingIngest: false,
-              ingestStatus: status,
-            };
-          } else {
-            updatedAsset = {
-              ...prev,
-              isPendingIngest: true,
-              ingestStatus: status,
-            };
+            updatedAssets[targetIndex] = updatedAsset;
           }
 
-          updatedAssets[targetIndex] = updatedAsset;
+          const stillPending = updatedAssets.some((a) => a.isPendingIngest);
+          const isTerminal = status === 'ready' || status === 'failed' || status === 'cancelled';
+          const isDone = !stillPending || (current >= total && isTerminal);
+          const effectiveTotal = Math.max(total, state.ingestTotal, 1);
+          const monotonicCurrent = isDone
+            ? effectiveTotal
+            : Math.min(effectiveTotal, Math.max(state.ingestCurrent, current));
+
           set({
-            assets: updatedAssets,
-            ingestTotal: total,
-            ingestCurrent: current,
-            ingestStatusMessage: status,
+            ...(targetIndex !== -1 ? { assets: updatedAssets } : {}),
+            ingestTotal: isDone ? 0 : effectiveTotal,
+            ingestCurrent: isDone ? 0 : monotonicCurrent,
+            ingestStatusMessage: isDone ? '' : status,
             isIngesting: !isDone,
           });
-        } else {
-          set({
-            ingestTotal: total,
-            ingestCurrent: current,
-            ingestStatusMessage: status,
-            isIngesting: !isDone,
-          });
-        }
+        })
+      )
+      .then(() => undefined)
+      .catch((err) => {
+        ingestListenerPromise = null;
+        console.warn('Failed to register import-progress listener:', err);
       });
-    });
   },
 
   initWaveformEventListener: () => {
-    if (!isTauri) return;
-    import('@tauri-apps/api/event').then(({ listen }) => {
-      listen<WaveformChunkPayload>('waveform-chunk-ready', (event) => {
-        const payload = event.payload;
-        if (!payload || !payload.filePath) return;
+    if (!isTauri || waveformListenerPromise) return;
+    waveformListenerPromise = import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen<WaveformChunkPayload>('waveform-chunk-ready', (event) => {
+          const payload = event.payload;
+          if (!payload || !payload.filePath) return;
 
-        const { clipId, filePath, chunkIndex, minMaxPairs, isLastChunk } = payload;
-        const state = get();
-        const currentPeaks = state.waveformData[filePath] || [];
+          const { clipId, filePath, chunkIndex, minMaxPairs, isLastChunk } = payload;
+          const state = get();
+          const currentPeaks = state.waveformData[filePath] || [];
 
-        // If chunkIndex is 0 or current peaks empty, replace; otherwise append
-        const updatedPeaks =
-          chunkIndex === 0 && currentPeaks.length > 0 && !isLastChunk
-            ? minMaxPairs
-            : [...currentPeaks, ...minMaxPairs];
+          // Replace placeholder pseudo-peaks on chunk 0; append subsequent chunks
+          const updatedPeaks =
+            chunkIndex === 0
+              ? minMaxPairs
+              : [...currentPeaks, ...minMaxPairs];
 
-        const updatedTracks = state.tracks.map((track) => ({
-          ...track,
-          clips: track.clips.map((c) => {
-            if (c.id === clipId || c.filePath === filePath) {
-              return {
-                ...c,
-                waveformStatus: isLastChunk
-                  ? ({ type: 'ready' } as const)
-                  : ({ type: 'streaming', chunksReady: chunkIndex + 1 } as const),
-                waveformPeaks: updatedPeaks,
-              };
-            }
-            return c;
-          }),
-        }));
+          const updatedTracks = state.tracks.map((track) => ({
+            ...track,
+            clips: track.clips.map((c) => {
+              if (c.id === clipId || c.filePath === filePath) {
+                return {
+                  ...c,
+                  waveformStatus: isLastChunk
+                    ? ({ type: 'ready' } as const)
+                    : ({ type: 'streaming', chunksReady: chunkIndex + 1 } as const),
+                  waveformPeaks: updatedPeaks,
+                };
+              }
+              return c;
+            }),
+          }));
 
-        set({
-          waveformData: {
-            ...state.waveformData,
-            [filePath]: updatedPeaks,
-          },
-          tracks: updatedTracks,
-        });
+          set({
+            waveformData: {
+              ...state.waveformData,
+              [filePath]: updatedPeaks,
+            },
+            tracks: updatedTracks,
+          });
+        })
+      )
+      .then(() => undefined)
+      .catch((err) => {
+        waveformListenerPromise = null;
+        console.warn('Failed to register waveform-chunk-ready listener:', err);
       });
-    });
   },
 
 
@@ -2318,24 +2404,45 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
       };
     });
 
-    set({
-      assets: [...assets, ...skeletonAssets],
+    set((state) => ({
+      assets: [...state.assets, ...skeletonAssets],
       isIngesting: true,
-      ingestTotal: uniquePaths.length,
-      ingestCurrent: 0,
+      ingestTotal: state.isIngesting ? state.ingestTotal + uniquePaths.length : uniquePaths.length,
+      ingestCurrent: state.isIngesting ? state.ingestCurrent : 0,
       ingestStatusMessage: 'pending',
-    });
+    }));
 
     // 2. Dispatch batch import to Rust backend queue
     if (isTauri) {
       try {
-        await tauriInvoke('import_media_batch', { filePaths: uniquePaths });
+        const res = await tauriInvoke<ImportBatchResult>('import_media_batch', { filePaths: uniquePaths });
+        if (!res) {
+          const skeletonIds = new Set(skeletonAssets.map((s) => s.id));
+          set((state) => ({
+            assets: state.assets.map((a) =>
+              skeletonIds.has(a.id) ? { ...a, isPendingIngest: false, ingestStatus: 'failed' } : a
+            ),
+            isIngesting: state.assets.some((a) => !skeletonIds.has(a.id) && a.isPendingIngest),
+          }));
+        }
       } catch (err) {
         console.error('Failed to dispatch import_media_batch:', err);
-        set({ isIngesting: false });
+        const skeletonIds = new Set(skeletonAssets.map((s) => s.id));
+        set((state) => ({
+          assets: state.assets.map((a) =>
+            skeletonIds.has(a.id) ? { ...a, isPendingIngest: false, ingestStatus: 'failed' } : a
+          ),
+          isIngesting: state.assets.some((a) => !skeletonIds.has(a.id) && a.isPendingIngest),
+        }));
       }
     } else {
-      set({ isIngesting: false });
+      const skeletonIds = new Set(skeletonAssets.map((s) => s.id));
+      set((state) => ({
+        assets: state.assets.map((a) =>
+          skeletonIds.has(a.id) ? { ...a, isPendingIngest: false, ingestStatus: 'ready' } : a
+        ),
+        isIngesting: false,
+      }));
     }
   },
 
@@ -2347,7 +2454,13 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
         console.warn('cancel_media_import error:', e);
       }
     }
-    set({ isIngesting: false });
+    set((state) => ({
+      isIngesting: false,
+      ingestStatusMessage: '',
+      assets: state.assets.map((a) =>
+        a.isPendingIngest ? { ...a, isPendingIngest: false, ingestStatus: 'cancelled' } : a
+      ),
+    }));
   },
 
   importFromNativePaths: async (paths) => {
@@ -4579,6 +4692,17 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
         },
       };
     });
+
+    if (isTauri && moves.length > 0) {
+      tauriInvoke('reposition_clips_batch', {
+        moves: moves.map((m) => ({
+          clipId: m.clipId,
+          startTime: m.newStartSec,
+          startTimeMs: Math.round(m.newStartSec * 1000),
+          startPositionSeconds: m.newStartSec,
+        })),
+      }).catch(() => {});
+    }
   },
 
   extractAudioFromClip: (clipId: string) => {
@@ -4711,9 +4835,21 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
 
   // Track-Level Multi-Sync Action with Configurable Idle Gap Placement
   syncAllTracks: (options) => {
-    const { tracks, syncPlacementMode, syncGapCushionSec, syncMasterTrackId, cameraOffsets } = get();
+    const {
+      tracks,
+      syncPlacementMode,
+      syncGapCushionSec,
+      syncMasterTrackId,
+      cameraOffsets,
+      videoSyncPattern,
+      audioSyncPattern,
+    } = get();
     const effectiveMasterId = syncMasterTrackId || tracks[0]?.id;
-    const pattern = typeof options === 'string' ? options : options?.pattern;
+    const legacyPattern = typeof options === 'string' ? options : options?.pattern;
+    const effectiveVideoPattern =
+      (typeof options === 'object' && options?.videoPattern) || legacyPattern || videoSyncPattern;
+    const effectiveAudioPattern =
+      (typeof options === 'object' && options?.audioPattern) || legacyPattern || audioSyncPattern;
     const placementMode =
       (typeof options === 'object' && options?.placementMode) || syncPlacementMode || 'compact';
     const cushionSec =
@@ -4731,11 +4867,14 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
 
     const items: ParsedItem[] = [];
 
-    // Parse timestamp for every clip placed across all active tracks
+    // Parse timestamp for every clip placed across all active tracks using track-type-specific pattern
     tracks.forEach((track) => {
+      const trackIsAudio = (track.trackType || track.type) === 'audio';
       track.clips.forEach((clip) => {
+        const isAudioClip = trackIsAudio || clip.mediaType === 'audio';
+        const pat = isAudioClip ? effectiveAudioPattern : effectiveVideoPattern;
         const epoch =
-          parseFilenameToEpoch(clip.name, pattern) || parseFilenameToEpoch(clip.filePath, pattern);
+          parseFilenameToEpoch(clip.name, pat) ?? parseFilenameToEpoch(clip.filePath, pat);
         if (epoch !== null) {
           const durMs =
             clip.durationMs || (clip.durationSeconds ? Math.round(clip.durationSeconds * 1000) : 30000);
@@ -4882,9 +5021,23 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
     };
   },
 
-  executeTauriSync: async (customPattern) => {
-    const { tracks, syncPlacementMode, syncGapCushionSec, syncMasterTrackId, cameraOffsets } = get();
+  executeTauriSync: async (options) => {
+    const {
+      tracks,
+      syncPlacementMode,
+      syncGapCushionSec,
+      syncMasterTrackId,
+      cameraOffsets,
+      videoSyncPattern,
+      audioSyncPattern,
+    } = get();
     const effectiveMasterId = syncMasterTrackId || tracks[0]?.id;
+
+    const legacyPattern = typeof options === 'string' ? options : options?.pattern;
+    const effectiveVideoPattern =
+      (typeof options === 'object' && options?.videoPattern) || legacyPattern || videoSyncPattern;
+    const effectiveAudioPattern =
+      (typeof options === 'object' && options?.audioPattern) || legacyPattern || audioSyncPattern;
 
     if (isTauri) {
       try {
@@ -4892,7 +5045,9 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
         const offsetsList = Object.values(cameraOffsets);
         const request: SyncRequest = {
           mode: 'filename',
-          pattern: customPattern,
+          pattern: legacyPattern || effectiveVideoPattern,
+          videoPattern: effectiveVideoPattern,
+          audioPattern: effectiveAudioPattern,
           tracks: cleanTracks,
           referenceTrackId: effectiveMasterId,
           placementMode:
@@ -4937,7 +5092,11 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
                     isSynced: true,
                     syncDeltaSeconds: co.offsetSeconds,
                   };
-                } else if (syncOffset && syncOffset.offsetSeconds !== undefined) {
+                } else if (
+                  syncOffset &&
+                  (!syncOffset.clipOffsets || syncOffset.clipOffsets.length === 0) &&
+                  syncOffset.offsetSeconds > 0
+                ) {
                   totalSynced++;
                   return {
                     ...clip,
@@ -5002,7 +5161,11 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
     }
 
     // Fallback to sophisticated frontend take-clustering & gap snapping
-    return get().syncAllTracks({ pattern: customPattern });
+    return get().syncAllTracks({
+      pattern: legacyPattern,
+      videoPattern: effectiveVideoPattern,
+      audioPattern: effectiveAudioPattern,
+    });
   },
 
   applySyncResults: (candidates) => {
@@ -5248,13 +5411,13 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
       (t) => (t.trackType === 'video' || t.type === 'video') && (t.solo || t.isSolo)
     );
 
-    // Helper to check if a track is visible and active for video monitoring
+    // Helper to check if a track is visible and active for video monitoring.
+    // Muting a track silences its audio only; visibility is controlled by track.visible.
     const isTrackValid = (t: MediaTrack) => {
       const isVideo = t.trackType === 'video' || t.type === 'video';
       const isVisible = t.visible !== false && t.isVisible !== false;
-      const isMuted = t.muted || t.isMuted;
       const passesSolo = !hasAnySolo || Boolean(t.solo || t.isSolo);
-      return isVideo && isVisible && !isMuted && passesSolo;
+      return isVideo && isVisible && passesSolo;
     };
 
     // Priority 1: Priority to active multicam track selection if it has a clip at current playhead
@@ -5326,9 +5489,8 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
     const videoTracks = tracks.filter((t) => {
       const isVideo = t.trackType === 'video' || t.type === 'video';
       const isVisible = t.visible !== false && t.isVisible !== false;
-      const isMuted = t.muted || t.isMuted;
       const passesSolo = !hasAnySolo || Boolean(t.solo || t.isSolo);
-      return isVideo && isVisible && !isMuted && passesSolo;
+      return isVideo && isVisible && passesSolo;
     });
 
     const layers: ActiveVideoLayer[] = [];
@@ -6332,33 +6494,39 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
   },
 
   initProxyEventListener: () => {
-    if (!isTauri) return;
-    import('@tauri-apps/api/event').then(({ listen }) => {
-      listen<any>('proxy-progress', (event) => {
-        const payload = event.payload;
-        if (!payload || !payload.path) return;
+    if (!isTauri || proxyListenerPromise) return;
+    proxyListenerPromise = import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen<any>('proxy-progress', (event) => {
+          const payload = event.payload;
+          if (!payload || !payload.path) return;
 
-        set((state) => ({
-          proxyProgress: { ...state.proxyProgress, [payload.path]: payload.progress },
-          proxyStatus: { ...state.proxyStatus, [payload.path]: payload.status },
-        }));
-
-        if (payload.status === 'completed' && payload.proxyPath) {
-          const pPath: string | undefined = payload.proxyPath || undefined;
           set((state) => ({
-            assets: state.assets.map((a) =>
-              a.filePath === payload.path ? { ...a, proxyPath: pPath, hasProxy: true } : a
-            ),
-            tracks: state.tracks.map((t) => ({
-              ...t,
-              clips: t.clips.map((c) =>
-                c.filePath === payload.path ? { ...c, proxyPath: pPath, hasProxy: true } : c
-              ),
-            })),
+            proxyProgress: { ...state.proxyProgress, [payload.path]: payload.progress },
+            proxyStatus: { ...state.proxyStatus, [payload.path]: payload.status },
           }));
-        }
+
+          if (payload.status === 'completed' && payload.proxyPath) {
+            const pPath: string | undefined = payload.proxyPath || undefined;
+            set((state) => ({
+              assets: state.assets.map((a) =>
+                a.filePath === payload.path ? { ...a, proxyPath: pPath, hasProxy: true } : a
+              ),
+              tracks: state.tracks.map((t) => ({
+                ...t,
+                clips: t.clips.map((c) =>
+                  c.filePath === payload.path ? { ...c, proxyPath: pPath, hasProxy: true } : c
+                ),
+              })),
+            }));
+          }
+        })
+      )
+      .then(() => undefined)
+      .catch((err) => {
+        proxyListenerPromise = null;
+        console.warn('Failed to register proxy-progress listener:', err);
       });
-    });
   },
 
 
@@ -7489,95 +7657,101 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
   },
 
   initStabilizationEventListener: () => {
-    if (!isTauri) return;
-    import('@tauri-apps/api/event').then(({ listen }) => {
-      listen<any>('stabilization-progress', (event) => {
-        const payload = event.payload;
-        if (!payload || !payload.clipId) return;
+    if (!isTauri || stabilizationListenerPromise) return;
+    stabilizationListenerPromise = import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen<any>('stabilization-progress', (event) => {
+          const payload = event.payload;
+          if (!payload || !payload.clipId) return;
 
-        const clipId = payload.clipId;
-        const pct = payload.percentage ?? 0;
-        const status = payload.status;
-        const trfPath = payload.transformsPath;
-        const matPath = payload.cacheMatrixPath;
-        const engineUsed = payload.engineUsed;
-        const hasGyro = payload.hasGyro;
-        const err = payload.error;
+          const clipId = payload.clipId;
+          const pct = payload.percentage ?? 0;
+          const status = payload.status;
+          const trfPath = payload.transformsPath;
+          const matPath = payload.cacheMatrixPath;
+          const engineUsed = payload.engineUsed;
+          const hasGyro = payload.hasGyro;
+          const err = payload.error;
 
-        set((state) => {
-          const nextAnalyzing = { ...state.isStabilizationAnalyzing };
-          if (pct >= 100 || status === 'ready' || status === 'error') {
-            delete nextAnalyzing[clipId];
-          } else {
-            nextAnalyzing[clipId] = pct;
+          set((state) => {
+            const nextAnalyzing = { ...state.isStabilizationAnalyzing };
+            if (pct >= 100 || status === 'ready' || status === 'error') {
+              delete nextAnalyzing[clipId];
+            } else {
+              nextAnalyzing[clipId] = pct;
+            }
+
+            const updatedTracks = state.tracks.map((t) => ({
+              ...t,
+              clips: t.clips.map((c) => {
+                if (c.id !== clipId) return c;
+                const curProf: StabilizationProfile = (c.stabilizationProfile ?? c.stabilization) ?? {
+                  enabled: true,
+                  detectionMode: 'auto',
+                  hasGyroData: Boolean(c.metadata?.hasGyroData),
+                  engineUsed: c.metadata?.hasGyroData ? 'gyroflow' : 'perspectiveHomography',
+                  smoothness: 0.5,
+                  cropModePolicy: 'dynamicAdaptiveZoom',
+                  maxCropLimit: 1.25,
+                  rollingShutterCompensationMs: 0.0,
+                  horizonLock: false,
+                  shakiness: 5,
+                  accuracy: 10,
+                  stepsize: 6,
+                  smoothing: 30,
+                  cropMode: 'auto',
+                  zoomPercent: 0,
+                  smoothingType: 'gaussian',
+                  status: { type: 'unanalyzed' },
+                };
+
+                let nextStatus: StabilizationStatus = curProf.status;
+                if (status === 'probing') {
+                  nextStatus = { type: 'probing' };
+                } else if (status === 'trackingMotion' || status === 'tracking_motion') {
+                  nextStatus = { type: 'trackingMotion', progress: pct };
+                } else if (status === 'analyzing') {
+                  nextStatus = { type: 'analyzing', progress: pct };
+                } else if (status === 'ready' || pct >= 100) {
+                  nextStatus = { type: 'ready' };
+                } else if (status === 'error') {
+                  nextStatus = { type: 'error', message: err };
+                }
+
+                const nextProf: StabilizationProfile = {
+                  ...curProf,
+                  enabled: true,
+                  status: nextStatus,
+                  transformsFilePath: trfPath ?? curProf.transformsFilePath,
+                  cacheMatrixPath: matPath ?? curProf.cacheMatrixPath,
+                  engineUsed: engineUsed ?? curProf.engineUsed,
+                  hasGyroData: hasGyro !== undefined ? hasGyro : curProf.hasGyroData,
+                };
+
+                return {
+                  ...c,
+                  stabilization: nextProf,
+                  stabilizationProfile: nextProf,
+                };
+              }),
+            }));
+
+            return {
+              isStabilizationAnalyzing: nextAnalyzing,
+              tracks: updatedTracks,
+            };
+          });
+
+          if (status === 'ready' || pct >= 100) {
+            get().validateStabilizationData(clipId).catch(() => {});
           }
-
-          const updatedTracks = state.tracks.map((t) => ({
-            ...t,
-            clips: t.clips.map((c) => {
-              if (c.id !== clipId) return c;
-              const curProf: StabilizationProfile = (c.stabilizationProfile ?? c.stabilization) ?? {
-                enabled: true,
-                detectionMode: 'auto',
-                hasGyroData: Boolean(c.metadata?.hasGyroData),
-                engineUsed: c.metadata?.hasGyroData ? 'gyroflow' : 'perspectiveHomography',
-                smoothness: 0.5,
-                cropModePolicy: 'dynamicAdaptiveZoom',
-                maxCropLimit: 1.25,
-                rollingShutterCompensationMs: 0.0,
-                horizonLock: false,
-                shakiness: 5,
-                accuracy: 10,
-                stepsize: 6,
-                smoothing: 30,
-                cropMode: 'auto',
-                zoomPercent: 0,
-                smoothingType: 'gaussian',
-                status: { type: 'unanalyzed' },
-              };
-
-              let nextStatus: StabilizationStatus = curProf.status;
-              if (status === 'probing') {
-                nextStatus = { type: 'probing' };
-              } else if (status === 'trackingMotion' || status === 'tracking_motion') {
-                nextStatus = { type: 'trackingMotion', progress: pct };
-              } else if (status === 'analyzing') {
-                nextStatus = { type: 'analyzing', progress: pct };
-              } else if (status === 'ready' || pct >= 100) {
-                nextStatus = { type: 'ready' };
-              } else if (status === 'error') {
-                nextStatus = { type: 'error', message: err };
-              }
-
-              const nextProf: StabilizationProfile = {
-                ...curProf,
-                enabled: true,
-                status: nextStatus,
-                transformsFilePath: trfPath ?? curProf.transformsFilePath,
-                cacheMatrixPath: matPath ?? curProf.cacheMatrixPath,
-                engineUsed: engineUsed ?? curProf.engineUsed,
-                hasGyroData: hasGyro !== undefined ? hasGyro : curProf.hasGyroData,
-              };
-
-              return {
-                ...c,
-                stabilization: nextProf,
-                stabilizationProfile: nextProf,
-              };
-            }),
-          }));
-
-          return {
-            isStabilizationAnalyzing: nextAnalyzing,
-            tracks: updatedTracks,
-          };
-        });
-
-        if (status === 'ready' || pct >= 100) {
-          get().validateStabilizationData(clipId).catch(() => {});
-        }
+        })
+      )
+      .then(() => undefined)
+      .catch((err) => {
+        stabilizationListenerPromise = null;
+        console.warn('Failed to register stabilization-progress listener:', err);
       });
-    });
   },
 
 }));

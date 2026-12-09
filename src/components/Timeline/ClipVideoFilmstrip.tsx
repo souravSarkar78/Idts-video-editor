@@ -1,12 +1,13 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { Film } from 'lucide-react';
-import { isTauri } from '../../store/timelineStore';
 import { formatTimecode } from '../../utils/timecode';
 import {
   getNearestCachedFrame,
   setCachedFrame,
   captureVideoFrame,
   getFilePoster,
+  resolveLocalAssetSrc,
+  subscribeFrameCache,
 } from '../../utils/frameCacheService';
 
 interface ClipVideoFilmstripProps {
@@ -19,6 +20,30 @@ interface ClipVideoFilmstripProps {
   fps?: number;
   visibleTimeRange?: { startSec: number; endSec: number };
   clipStartSec?: number;
+}
+
+// Throttle concurrent hidden <video> sample decoders across all timeline clips to prevent WebView2 OOM
+const MAX_CONCURRENT_FILMSTRIP_DECODES = 2;
+let activeFilmstripDecodes = 0;
+const filmstripDecodeWaiters: Array<() => void> = [];
+
+function acquireFilmstripSlot(): Promise<void> {
+  if (activeFilmstripDecodes < MAX_CONCURRENT_FILMSTRIP_DECODES) {
+    activeFilmstripDecodes++;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    filmstripDecodeWaiters.push(() => {
+      activeFilmstripDecodes++;
+      resolve();
+    });
+  });
+}
+
+function releaseFilmstripSlot(): void {
+  activeFilmstripDecodes = Math.max(0, activeFilmstripDecodes - 1);
+  const next = filmstripDecodeWaiters.shift();
+  if (next) next();
 }
 
 export const ClipVideoFilmstrip: React.FC<ClipVideoFilmstripProps> = React.memo(({
@@ -63,21 +88,31 @@ export const ClipVideoFilmstrip: React.FC<ClipVideoFilmstripProps> = React.memo(
     visibleIndices.push(i);
   }
 
-  // Revision state triggered when new frames are added to global cache
+  // Revision state triggered when new frames or posters are added to global cache
   const [, setCacheRev] = useState(0);
+  const [failedSrcs, setFailedSrcs] = useState<Record<string, boolean>>({});
   const isCancelledRef = useRef(false);
 
-  // Background frame extractor: lightweight sample points (head, mid, tail) with preload="metadata"
+  // Sync automatically whenever another clip, track, or MediaPool thumbnail updates frames/posters for this file
+  useEffect(() => {
+    setFailedSrcs({});
+    return subscribeFrameCache(filePath, () => {
+      setCacheRev((r) => r + 1);
+    });
+  }, [filePath]);
+
+  // Background frame extractor: lightweight sample points with preload="metadata"
   useEffect(() => {
     isCancelledRef.current = false;
     if (!filePath || durationSeconds <= 0) return;
 
-    // Distribute sample keyframes: head, mid, tail (max 3-4 keyframes, avoiding heavy browser seeking)
-    const candidateTimes = [
-      inPointSeconds + 0.1,
-      inPointSeconds + durationSeconds * 0.5,
-      Math.max(inPointSeconds + 0.1, inPointSeconds + durationSeconds - 0.5),
-    ];
+    // Distribute sample keyframes evenly while bounding decode cost
+    const ratios = durationSeconds > 60 ? [0.02, 0.25, 0.5, 0.75, 0.96] : [0.05, 0.5, 0.95];
+    const minT = inPointSeconds + 0.05;
+    const maxT = Math.max(minT, inPointSeconds + durationSeconds - 0.1);
+    const candidateTimes = ratios.map((r) =>
+      Math.min(maxT, Math.max(minT, inPointSeconds + durationSeconds * r))
+    );
 
     const missingTimes = candidateTimes.filter(
       (t) => !getNearestCachedFrame(filePath, t, 1.0)
@@ -88,16 +123,13 @@ export const ClipVideoFilmstrip: React.FC<ClipVideoFilmstripProps> = React.memo(
     let cleanupVideo: (() => void) | null = null;
 
     const extractSamples = async () => {
+      await acquireFilmstripSlot();
+      if (isCancelledRef.current) {
+        releaseFilmstripSlot();
+        return;
+      }
       try {
-        let videoSrc = filePath;
-        if (isTauri && typeof window !== 'undefined') {
-          try {
-            const internals = (window as any).__TAURI_INTERNALS__;
-            if (internals?.convertFileSrc) {
-              videoSrc = internals.convertFileSrc(filePath, 'asset');
-            }
-          } catch {}
-        }
+        const videoSrc = resolveLocalAssetSrc(filePath) || filePath;
 
         const video = document.createElement('video');
         video.crossOrigin = 'anonymous';
@@ -108,71 +140,92 @@ export const ClipVideoFilmstrip: React.FC<ClipVideoFilmstripProps> = React.memo(
 
         cleanupVideo = () => {
           try {
-            video.src = '';
+            video.removeAttribute('src');
             video.load();
           } catch {}
         };
 
-        // Wait for video metadata to load
-        await new Promise<void>((resolve) => {
+        // Wait for video metadata + initial frame surface (up to 5s for large MP4s)
+        const loadOk = await new Promise<boolean>((resolve) => {
           let resolved = false;
-          const onReady = () => {
-            if (!resolved) {
-              resolved = true;
-              video.removeEventListener('loadeddata', onReady);
-              video.removeEventListener('loadedmetadata', onReady);
-              video.removeEventListener('canplay', onReady);
-              video.removeEventListener('error', onError);
-              resolve();
-            }
+          let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+          const finish = (ok: boolean) => {
+            if (resolved) return;
+            resolved = true;
+            if (fallbackTimer) clearTimeout(fallbackTimer);
+            video.removeEventListener('loadeddata', onData);
+            video.removeEventListener('canplay', onData);
+            video.removeEventListener('error', onError);
+            resolve(ok);
           };
-          const onError = () => {
-            if (!resolved) {
-              resolved = true;
-              resolve();
-            }
-          };
+          const onData = () => finish(true);
+          const onError = () => finish(false);
 
-          video.addEventListener('loadeddata', onReady);
-          video.addEventListener('loadedmetadata', onReady);
-          video.addEventListener('canplay', onReady);
+          if (video.readyState >= 2) {
+            finish(true);
+            return;
+          }
+          video.addEventListener('loadeddata', onData);
+          video.addEventListener('canplay', onData);
           video.addEventListener('error', onError);
-          setTimeout(onReady, 1800);
+          fallbackTimer = setTimeout(() => finish(video.readyState >= 1 || video.videoWidth > 0), 5000);
         });
 
-        if (isCancelledRef.current) {
+        if (isCancelledRef.current || !loadOk) {
           cleanupVideo();
           return;
         }
 
-        let anyExtracted = false;
+        // Capture initial loaded frame right away if useful as early fallback
+        if (video.readyState >= 2 && video.videoWidth > 0 && !video.seeking) {
+          const initialFrame = captureVideoFrame(video, 120, 68);
+          if (initialFrame) {
+            setCachedFrame(filePath, video.currentTime || inPointSeconds, initialFrame);
+          }
+        }
 
         // Decode each missing keyframe
         for (const targetTime of missingTimes) {
           if (isCancelledRef.current) break;
 
           const clampedTime = Math.min(
-            video.duration || totalDurationSeconds,
+            Math.max(0.05, (video.duration || totalDurationSeconds) - 0.05),
             Math.max(0, targetTime)
           );
 
-          try {
-            video.currentTime = clampedTime;
-          } catch {
-            continue;
-          }
-
           await new Promise<void>((resolve) => {
             let seekDone = false;
+            let timer: ReturnType<typeof setTimeout> | null = null;
+            const finishSeek = () => {
+              if (seekDone) return;
+              seekDone = true;
+              if (timer) clearTimeout(timer);
+              video.removeEventListener('seeked', onSeeked);
+              video.removeEventListener('error', finishSeek);
+              resolve();
+            };
             const onSeeked = () => {
-              if (!seekDone) {
-                seekDone = true;
-                video.removeEventListener('seeked', onSeeked);
-                resolve();
+              if (video.readyState >= 2) {
+                finishSeek();
+              } else {
+                const onPaint = () => {
+                  video.removeEventListener('canplay', onPaint);
+                  video.removeEventListener('loadeddata', onPaint);
+                  finishSeek();
+                };
+                video.addEventListener('canplay', onPaint);
+                video.addEventListener('loadeddata', onPaint);
+                setTimeout(onPaint, 350);
               }
             };
             video.addEventListener('seeked', onSeeked);
-            setTimeout(onSeeked, 400);
+            video.addEventListener('error', finishSeek);
+            timer = setTimeout(finishSeek, 2000);
+            try {
+              video.currentTime = clampedTime;
+            } catch {
+              finishSeek();
+            }
           });
 
           if (isCancelledRef.current) break;
@@ -180,20 +233,16 @@ export const ClipVideoFilmstrip: React.FC<ClipVideoFilmstripProps> = React.memo(
           if (video.videoWidth > 0 && !video.seeking) {
             const dataUrl = captureVideoFrame(video, 120, 68);
             if (dataUrl) {
-              setCachedFrame(filePath, targetTime, dataUrl);
-              anyExtracted = true;
+              setCachedFrame(filePath, clampedTime, dataUrl);
             }
           }
         }
 
         cleanupVideo();
-
-        // Batch notify React exactly once when sampling completes
-        if (anyExtracted && !isCancelledRef.current) {
-          setCacheRev((r) => r + 1);
-        }
       } catch {
         if (cleanupVideo) cleanupVideo();
+      } finally {
+        releaseFilmstripSlot();
       }
     };
 
@@ -220,9 +269,12 @@ export const ClipVideoFilmstrip: React.FC<ClipVideoFilmstripProps> = React.memo(
         // 1. Closest authentic frame within 2 seconds
         let imgUrl: string | undefined = getNearestCachedFrame(filePath, frameTime, 2.0) || undefined;
 
-        // 2. Fallback to nearest cached frame across the entire clip if still extracting
+        // 2. Fallback to nearest cached frame across the entire clip if still extracting, or resolved FFmpeg poster
         if (!imgUrl) {
           imgUrl = getNearestCachedFrame(filePath, frameTime, Infinity) || poster || undefined;
+        }
+        if (imgUrl && failedSrcs[imgUrl]) {
+          imgUrl = undefined;
         }
 
         return (
@@ -240,6 +292,11 @@ export const ClipVideoFilmstrip: React.FC<ClipVideoFilmstripProps> = React.memo(
               <img
                 src={imgUrl}
                 alt=""
+                onError={() => {
+                  if (imgUrl) {
+                    setFailedSrcs((prev) => (prev[imgUrl!] ? prev : { ...prev, [imgUrl!]: true }));
+                  }
+                }}
                 className="h-full object-cover select-none pointer-events-none"
                 style={{
                   width: isFrameLevel ? '100%' : `${aspectTileWidth}px`,

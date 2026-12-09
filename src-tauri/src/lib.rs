@@ -45,79 +45,92 @@ fn scan_folder_recursive(dir: &Path, media_files: &mut Vec<String>) {
 
 /// Prompts native Windows file picker supporting standard video and audio formats
 #[tauri::command]
-fn open_file_dialog() -> Result<Vec<String>, String> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let ps_script = r#"
-            Add-Type -AssemblyName System.Windows.Forms
-            $d = New-Object System.Windows.Forms.OpenFileDialog
-            $d.Multiselect = $true
-            $d.Filter = "Media Files (*.mp4;*.mov;*.mkv;*.avi;*.wav;*.mp3)|*.mp4;*.mov;*.mkv;*.avi;*.wav;*.mp3|All Files (*.*)|*.*"
-            if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-                $d.FileNames | ForEach-Object { Write-Output $_ }
-            }
-        "#;
+async fn open_file_dialog() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let ps_script = r#"
+                [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+                Add-Type -AssemblyName System.Windows.Forms
+                $d = New-Object System.Windows.Forms.OpenFileDialog
+                $d.Multiselect = $true
+                $d.Filter = "Media Files (*.mp4;*.mov;*.mkv;*.avi;*.webm;*.m4v;*.wav;*.mp3;*.aac;*.m4a;*.flac;*.ogg)|*.mp4;*.mov;*.mkv;*.avi;*.webm;*.m4v;*.wav;*.mp3;*.aac;*.m4a;*.flac;*.ogg|All Files (*.*)|*.*"
+                if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                    $d.FileNames | ForEach-Object { Write-Output $_ }
+                }
+            "#;
 
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .output()
-            .map_err(|e| format!("Failed to launch file picker dialog: {}", e))?;
+            let output = std::process::Command::new("powershell")
+                .args(["-Sta", "-NoProfile", "-NonInteractive", "-Command", ps_script])
+                .creation_flags(0x08000000) // CREATE_NO_WINDOW
+                .output()
+                .map_err(|e| format!("Failed to launch file picker dialog: {}", e))?;
 
-        let out_str = String::from_utf8_lossy(&output.stdout);
-        let files: Vec<String> = out_str
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect();
+            let out_str = String::from_utf8_lossy(&output.stdout);
+            let files: Vec<String> = out_str
+                .lines()
+                .map(|l| l.trim().trim_start_matches('\u{feff}').to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
 
-        Ok(files)
-    }
+            Ok(files)
+        }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        Ok(Vec::new())
-    }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(Vec::new())
+        }
+    })
+    .await
+    .map_err(|e| format!("File dialog task failed: {}", e))?
 }
 
 /// Prompts native Windows folder picker and reads all supported video/audio files recursively
 #[tauri::command]
-fn open_folder_dialog() -> Result<Vec<String>, String> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let ps_script = r#"
-            Add-Type -AssemblyName System.Windows.Forms
-            $d = New-Object System.Windows.Forms.FolderBrowserDialog
-            $d.Description = "Select Folder to Import Media"
-            $d.ShowNewFolderButton = $false
-            if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-                Write-Output $d.SelectedPath
+async fn open_folder_dialog() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let ps_script = r#"
+                [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+                Add-Type -AssemblyName System.Windows.Forms
+                $d = New-Object System.Windows.Forms.FolderBrowserDialog
+                $d.Description = "Select Folder to Import Media"
+                $d.ShowNewFolderButton = $false
+                if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                    Write-Output $d.SelectedPath
+                }
+            "#;
+
+            let output = std::process::Command::new("powershell")
+                .args(["-Sta", "-NoProfile", "-NonInteractive", "-Command", ps_script])
+                .creation_flags(0x08000000) // CREATE_NO_WINDOW
+                .output()
+                .map_err(|e| format!("Failed to launch folder picker dialog: {}", e))?;
+
+            let folder_path = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .trim_start_matches('\u{feff}')
+                .to_string();
+            if folder_path.is_empty() {
+                return Ok(Vec::new());
             }
-        "#;
 
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .output()
-            .map_err(|e| format!("Failed to launch folder picker dialog: {}", e))?;
-
-        let folder_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if folder_path.is_empty() {
-            return Ok(Vec::new());
+            let mut media_files = Vec::new();
+            scan_folder_recursive(Path::new(&folder_path), &mut media_files);
+            media_files.sort();
+            Ok(media_files)
         }
 
-        let mut media_files = Vec::new();
-        scan_folder_recursive(Path::new(&folder_path), &mut media_files);
-        media_files.sort();
-        Ok(media_files)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        Ok(Vec::new())
-    }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(Vec::new())
+        }
+    })
+    .await
+    .map_err(|e| format!("Folder dialog task failed: {}", e))?
 }
 
 /// Prompts native Windows save file picker for video export destination
@@ -767,10 +780,24 @@ fn stop_audio_recording(
     crate::engine::audio_capture::stop_recording(output_filename, audio_data_base64)
 }
 
-/// Reads an audio or media file directly from disk into raw binary bytes
+/// Reads an audio or media file directly from disk into raw binary bytes (zero JSON bloat)
 #[tauri::command]
-fn read_audio_file(path: String) -> Result<Vec<u8>, String> {
-    std::fs::read(&path).map_err(|e| format!("Failed to read file '{}': {}", path, e))
+async fn read_audio_file(path: String) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| format!("Failed to stat file '{}': {}", path, e))?;
+        if meta.len() > 256 * 1024 * 1024 {
+            return Err(format!(
+                "Audio file '{}' exceeds 256MB in-memory decode cap",
+                path
+            ));
+        }
+        let bytes = std::fs::read(&path)
+            .map_err(|e| format!("Failed to read file '{}': {}", path, e))?;
+        Ok(tauri::ipc::Response::new(bytes))
+    })
+    .await
+    .map_err(|e| format!("read_audio_file task failed: {}", e))?
 }
 
 /// Native window control: Minimize window to taskbar
@@ -971,7 +998,8 @@ pub fn run() {
             add_clip_to_timeline,
             start_background_waveform,
             delete_media_batch,
-            get_available_effects
+            get_available_effects,
+            reposition_clips_batch
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

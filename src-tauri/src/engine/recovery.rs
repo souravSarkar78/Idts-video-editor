@@ -12,7 +12,7 @@ use crate::models::project::ProjectData;
 
 static LAST_KNOWN_PROJECT: OnceLock<Arc<Mutex<Option<ProjectData>>>> = OnceLock::new();
 
-fn get_last_project_store() -> &'static Arc<Mutex<Option<ProjectData>>> {
+pub(crate) fn get_last_project_store() -> &'static Arc<Mutex<Option<ProjectData>>> {
     LAST_KNOWN_PROJECT.get_or_init(|| Arc::new(Mutex::new(None)))
 }
 
@@ -76,6 +76,36 @@ pub fn purge_media_from_cached_project(media_ids: &[String]) {
                 });
             }
             project.media_pool.assets.retain(|asset| !media_ids.contains(&asset.id));
+        }
+    }
+}
+
+/// Updates positions of specified clips in the in-memory cached project snapshot
+/// without altering unselected clips, track layouts, or media pool links.
+pub fn reposition_clips_in_cached_project(moves: &[crate::models::ipc::ClipRepositionItem]) {
+    if moves.is_empty() {
+        return;
+    }
+    if let Ok(mut store) = get_last_project_store().lock() {
+        if let Some(ref mut project) = *store {
+            let move_map: std::collections::HashMap<&str, &crate::models::ipc::ClipRepositionItem> =
+                moves.iter().map(|m| (m.clip_id.as_str(), m)).collect();
+
+            for track in &mut project.timeline.tracks {
+                for clip in &mut track.clips {
+                    if let Some(m) = move_map.get(clip.id.as_str()) {
+                        let sec = m.start_position_seconds
+                            .or(m.start_time)
+                            .or_else(|| m.start_time_ms.map(|ms| ms as f64 / 1000.0))
+                            .unwrap_or(0.0)
+                            .max(0.0);
+                        let ms = (sec * 1000.0).round() as i64;
+                        clip.start_time_ms = ms;
+                        clip.start_position_seconds = Some(sec);
+                        clip.start_time = Some(sec);
+                    }
+                }
+            }
         }
     }
 }

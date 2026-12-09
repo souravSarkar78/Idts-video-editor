@@ -76,6 +76,7 @@ export interface Clip {
   inPointSeconds?: number;
   outPointSeconds?: number;
   startPositionSeconds?: number;
+  startTime?: number;
   durationSeconds?: number;
   isSynced?: boolean;
   syncDeltaSeconds?: number;
@@ -591,6 +592,8 @@ export type SyncPlacementMode = 'compact' | 'absolute' | 'custom_gap';
 export interface SyncRequest {
   mode: SyncMode;
   pattern?: string;
+  videoPattern?: string;
+  audioPattern?: string;
   tracks?: MediaTrack[];
   referenceTrackId?: string;
   trackIds?: string[];
@@ -623,6 +626,13 @@ export interface TrackSyncOffset {
   offsetSeconds: number;
   earliestClipTimestamp?: string;
   clipOffsets?: ClipSyncOffset[];
+}
+
+export interface ClipRepositionItem {
+  clipId: string;
+  startTime?: number;
+  startTimeMs?: number;
+  startPositionSeconds?: number;
 }
 
 export type HardwareEncoder = 'h264_nvenc' | 'h264_qsv' | 'h264_amf' | 'libx264';
