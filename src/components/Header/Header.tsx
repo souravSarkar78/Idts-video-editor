@@ -477,7 +477,7 @@ export const Header: React.FC = () => {
                         type="button"
                         onClick={() => {
                           setIsFileMenuOpen(false);
-                          rippleDeleteClip(selectedClipId || undefined);
+                          rippleDeleteClip();
                         }}
                         className="w-full flex items-center justify-between px-3.5 py-1.5 hover:bg-[#1C202B] text-[#F0F3F8] hover:text-[#38BDF8] transition-colors cursor-pointer"
                       >

@@ -145,6 +145,7 @@ export const Timeline: React.FC = () => {
     isSnappingEnabled,
     toggleSnapping,
     calculateSnappedPosition,
+    calculateGroupSnappedDelta,
     pushHistory,
     undo,
     redo,
@@ -241,6 +242,7 @@ export const Timeline: React.FC = () => {
       isSnappingEnabled: state.isSnappingEnabled,
       toggleSnapping: state.toggleSnapping,
       calculateSnappedPosition: state.calculateSnappedPosition,
+      calculateGroupSnappedDelta: state.calculateGroupSnappedDelta,
       pushHistory: state.pushHistory,
       undo: state.undo,
       redo: state.redo,
@@ -765,21 +767,17 @@ export const Timeline: React.FC = () => {
               ? Array.from(draggingClip.selectedClipPositions.entries()).map(([id, initialStartTime]) => ({ id, initialStartTime }))
               : null;
 
-          // Multi-Clip Selection Drag: Rigid Group Clamping & Lockstep Translation
+          // Multi-Clip Selection Drag: Rigid Group Clamping, Magnetic Snapping & Lockstep Translation
           if (snapshot && snapshot.length > 1) {
-            // Rigid Group Clamping Math:
-            // 1. Identify the earliest startTime among all selected clips at drag start:
-            const groupMinStartTime = Math.min(...snapshot.map((c) => c.initialStartTime));
-
-            // 2. Convert horizontal pixel movement to time delta:
+            // Convert horizontal pixel movement to time delta:
             const rawTimeDelta = (clientX - draggingClip.initialMouseX) / zoom;
 
-            // 3. Enforce a single collective clamp across the entire selection:
-            const rigidClampedDelta = Math.max(-groupMinStartTime, rawTimeDelta);
+            // Compute a single collective rigid clamp + magnetic snap delta across all selected clips:
+            // When the earliest clip hits 0.0s, rigidClampedDelta === -groupMinStartTime and all
+            // trailing clips freeze in their exact relative positions, eliminating accordion bugs.
+            const rigidClampedDelta = calculateGroupSnappedDelta(snapshot, rawTimeDelta, zoom);
 
-            // 4. Apply this exact identical rigidClampedDelta to every clip in the group:
-            // Effect: When the earliest clip hits 0.0s (rigidClampedDelta === -groupMinStartTime),
-            // all trailing clips freeze in their exact relative positions instantly, eliminating accordion/collapsing bugs.
+            // Apply this exact identical rigidClampedDelta to every clip in the group:
             const moves = snapshot.map((clip) => {
               const nextStartTime = clip.initialStartTime + rigidClampedDelta;
               return {
@@ -873,6 +871,7 @@ export const Timeline: React.FC = () => {
     zoom,
     allClips,
     calculateSnappedPosition,
+    calculateGroupSnappedDelta,
     tracks,
     selectClips,
     durationSeconds,
@@ -1315,18 +1314,18 @@ export const Timeline: React.FC = () => {
           {/* 7. Ripple Delete */}
           <button
             onClick={() => {
-              if (selectedClipId) rippleDeleteClip(selectedClipId);
+              if (selectedClipId || selectedClipIds.length > 0) rippleDeleteClip();
             }}
-            disabled={!selectedClipId}
-            title="Ripple Delete (Shift+Del): Delete clip and close timeline gap"
+            disabled={!selectedClipId && selectedClipIds.length === 0}
+            title="Ripple Delete (Shift+Del): Delete selected clip(s) across tracks and close timeline gaps"
             className={`w-7 h-7 flex items-center justify-center rounded-md transition-colors border ${
-              selectedClipId
+              selectedClipId || selectedClipIds.length > 0
                 ? 'bg-[#1C202B] hover:bg-amber-500/20 text-amber-400 border-amber-500/30 cursor-pointer shadow-[0_0_6px_rgba(245,158,11,0.2)]'
                 : 'text-[#3E4554] border-transparent cursor-not-allowed'
             }`}
           >
             <div className="relative flex items-center justify-center">
-              <Trash2 size={13} className={selectedClipId ? 'text-amber-400' : 'text-[#3E4554]'} />
+              <Trash2 size={13} className={selectedClipId || selectedClipIds.length > 0 ? 'text-amber-400' : 'text-[#3E4554]'} />
               <span className="absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-amber-400" />
             </div>
           </button>
@@ -1911,7 +1910,11 @@ export const Timeline: React.FC = () => {
           >
             <div className="flex items-center gap-2.5">
               <Trash2 size={13} className="text-amber-400" />
-              <span>Ripple Delete</span>
+              <span>
+                {selectedClipIds.length > 1 && selectedClipIds.includes(contextMenu.clipId)
+                  ? `Ripple Delete (${selectedClipIds.length} clips)`
+                  : 'Ripple Delete'}
+              </span>
             </div>
             <span className="text-[10px] font-mono text-[#64748B]">Shift+Del</span>
           </button>

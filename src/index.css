@@ -26,8 +26,8 @@ body {
 
 /* Custom Sleek Dark Studio Scrollbars */
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
@@ -35,12 +35,37 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #1E222A;
-  border-radius: 3px;
+  background: #334155;
+  border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #2A303C;
+  background: #38BDF8;
+}
+
+/* Prominent, thick, high-contrast timeline horizontal/vertical slider */
+[data-timeline-scroll="true"]::-webkit-scrollbar {
+  width: 11px;
+  height: 12px;
+}
+
+[data-timeline-scroll="true"]::-webkit-scrollbar-track {
+  background: #090C12;
+  border-top: 1px solid #1E293B;
+}
+
+[data-timeline-scroll="true"]::-webkit-scrollbar-thumb {
+  background: linear-gradient(90deg, #0284C7, #38BDF8);
+  border: 2px solid #090C12;
+  border-radius: 6px;
+}
+
+[data-timeline-scroll="true"]::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(90deg, #0EA5E9, #7DD3FC);
+}
+
+[data-timeline-scroll="true"]::-webkit-scrollbar-corner {
+  background: #090C12;
 }
 
 /* Studio custom slider styling */

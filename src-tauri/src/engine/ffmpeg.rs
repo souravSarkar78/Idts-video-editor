@@ -18,8 +18,9 @@ use crate::engine::filtergraph::{
     build_stabilization_filter_chain, escape_ffmpeg_filter_path, FilterGraph, VideoEncoder,
 };
 use crate::models::ipc::{
-    ColorCorrection, ColorGradingProfile, ExportConfig as IpcExportConfig, ExportProgress,
-    KeyframeTrack, LensEffects, MediaType, SpeedProfile, StabilizationSettings, TrackType, Transition,
+    AudioProcessingSettings, ColorCorrection, ColorGradingProfile, ExportConfig as IpcExportConfig,
+    ExportProgress, KeyframeTrack, LensEffects, MediaType, SpeedProfile, StabilizationSettings,
+    TrackType, Transition,
 };
 
 /// Canonical Tauri sidecar executable names registered in `tauri.conf.json`.
@@ -501,6 +502,7 @@ struct ExportClipItem {
     stabilization: Option<StabilizationSettings>,
     color_grading: Option<ColorGradingProfile>,
     track_grading: Option<ColorGradingProfile>,
+    audio_processing: Option<AudioProcessingSettings>,
     is_adjustment_layer: bool,
 }
 
@@ -634,6 +636,7 @@ pub fn execute_export<R: Runtime>(
                 },
                 color_grading: clip.color_grading.clone(),
                 track_grading: track.track_grading.clone(),
+                audio_processing: clip.audio_processing.clone(),
                 is_adjustment_layer: is_adj,
             });
         }
@@ -922,10 +925,45 @@ fn run_ffmpeg_export_process<R: Runtime>(
 
             a_filters.push(format!("adelay={}|{}", delay_ms, delay_ms));
 
-            // Clip-level Inspector audio volume in dB
-            if let Some(vol_db) = clip.volume_db {
+            // Clip-level Inspector audio volume / float headroom attenuation in dB (apply before dynamics/limiter)
+            let resolved_vol_db = clip
+                .volume_db
+                .or_else(|| clip.audio_processing.as_ref().map(|ap| ap.gain_db));
+            if let Some(vol_db) = resolved_vol_db {
                 if vol_db.abs() > 0.05 {
                     a_filters.push(format!("volume={:.1}dB", vol_db));
+                }
+            }
+
+            if let Some(ref ap) = clip.audio_processing {
+                if ap.high_pass_enabled == Some(true) {
+                    let hp_hz = ap.high_pass_hz.unwrap_or(80.0).clamp(20.0, 500.0);
+                    a_filters.push(format!("highpass=f={:.0}", hp_hz));
+                }
+                if ap.bass_gain.abs() > 0.05 {
+                    a_filters.push(format!("bass=g={:.1}:f=100", ap.bass_gain.clamp(-15.0, 15.0)));
+                }
+                if ap.mid_gain.abs() > 0.05 {
+                    a_filters.push(format!(
+                        "equalizer=f=1000:t=q:w=1.0:g={:.1}",
+                        ap.mid_gain.clamp(-15.0, 15.0)
+                    ));
+                }
+                if ap.treble_gain.abs() > 0.05 {
+                    a_filters.push(format!("treble=g={:.1}:f=8000", ap.treble_gain.clamp(-15.0, 15.0)));
+                }
+                if ap.dynamics_enabled == Some(true) {
+                    let ratio = ap.compressor_ratio.unwrap_or(3.0).clamp(1.0, 20.0);
+                    let ceiling_db = ap.ceiling_db.unwrap_or(-1.0).clamp(-12.0, -0.1);
+                    let limit_lin = 10f32.powf(ceiling_db / 20.0).clamp(0.0625, 1.0);
+                    a_filters.push(format!(
+                        "acompressor=threshold=-16dB:ratio={:.2}:attack=5:release=80",
+                        ratio
+                    ));
+                    a_filters.push(format!(
+                        "alimiter=limit={:.4}:attack=2:release=40:level=disabled",
+                        limit_lin
+                    ));
                 }
             }
 

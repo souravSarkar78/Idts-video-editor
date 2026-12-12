@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { useTimelineStore } from '../../store/timelineStore';
 import { VolumeKeyframePoint, WaveformStatus } from '../../types/ipc';
+import { dbToLinearGain, subscribeRuntimeFloatDetection } from '../../utils/audioFloatUtils';
 
 interface ClipAudioWaveformProps {
   filePath: string;
@@ -21,6 +22,11 @@ interface ClipAudioWaveformProps {
   sensitivity?: number;
   visibleTimeRange?: { startSec: number; endSec: number };
   clipStartSec?: number;
+  isFloatSource?: boolean;
+  highPassEnabled?: boolean;
+  highPassHz?: number;
+  dynamicsEnabled?: boolean;
+  ceilingDb?: number;
 }
 
 export const ClipAudioWaveform: React.FC<ClipAudioWaveformProps> = React.memo(({
@@ -42,6 +48,11 @@ export const ClipAudioWaveform: React.FC<ClipAudioWaveformProps> = React.memo(({
   sensitivity = 6.0,
   visibleTimeRange,
   clipStartSec = 0,
+  isFloatSource = false,
+  highPassEnabled = false,
+  highPassHz = 80,
+  dynamicsEnabled = false,
+  ceilingDb = -1.0,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rawPeaks = useTimelineStore((state) => state.waveformData[filePath]);
@@ -50,8 +61,13 @@ export const ClipAudioWaveform: React.FC<ClipAudioWaveformProps> = React.memo(({
   const addOrUpdateVolumeKeyframe = useTimelineStore((state) => state.addOrUpdateVolumeKeyframe);
   const removeVolumeKeyframe = useTimelineStore((state) => state.removeVolumeKeyframe);
 
+  const [runtimeRev, setRuntimeRev] = useState(0);
   const [activeDragIndex, setActiveDragIndex] = useState<number | null>(null);
   const dragStartRef = useRef<{ clientX: number; clientY: number; origTime: number; origValue: number } | null>(null);
+
+  useEffect(() => {
+    return subscribeRuntimeFloatDetection(() => setRuntimeRev((r) => r + 1));
+  }, []);
 
   useEffect(() => {
     if (filePath && (!rawPeaks || rawPeaks.length === 0)) {
@@ -203,12 +219,50 @@ export const ClipAudioWaveform: React.FC<ClipAudioWaveformProps> = React.memo(({
       return s - Math.floor(s);
     };
 
+    const gainLinear = dbToLinearGain(volumeDb);
+    const limitLinear = dynamicsEnabled ? dbToLinearGain(ceilingDb) : 1.0;
+    const hasOverZeroRaw = peaks.some((p) => p > 1.001);
+    const showHeadroomBand = Boolean(
+      isFloatSource || hasOverZeroRaw || dynamicsEnabled || volumeDb > 0.05
+    );
+    const zeroDbfsHeight = showHeadroomBand ? usableH * 0.8 : usableH;
+    const maxDisplayLinear = showHeadroomBand ? 1.25 : 1.0;
+
+    if (showHeadroomBand) {
+      // 0 dBFS ceiling marker lines
+      ctx.strokeStyle = 'rgba(245, 158, 11, 0.35)';
+      ctx.lineWidth = 0.75;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(0, midY - zeroDbfsHeight);
+      ctx.lineTo(w, midY - zeroDbfsHeight);
+      ctx.moveTo(0, midY + zeroDbfsHeight);
+      ctx.lineTo(w, midY + zeroDbfsHeight);
+      ctx.stroke();
+
+      // Active limiter ceiling guideline
+      if (dynamicsEnabled) {
+        const ceilYOffset = Math.min(usableH, limitLinear * zeroDbfsHeight);
+        ctx.strokeStyle = 'rgba(16, 185, 129, 0.55)';
+        ctx.beginPath();
+        ctx.moveTo(0, midY - ceilYOffset);
+        ctx.lineTo(w, midY - ceilYOffset);
+        ctx.moveTo(0, midY + ceilYOffset);
+        ctx.lineTo(w, midY + ceilYOffset);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+    }
+
+    const clippedColumns: Array<{ x: number; outOff: number }> = [];
+    const recoveredColumns: Array<{ x: number; rawOff: number }> = [];
+
     /**
      * Draw Continuous Line / Polyline Oscillogram (True Bipolar Min-Max Peak-to-Peak)
      * Connects alternating min and max sample points continuously across every horizontal pixel column.
      * ZERO fill (completely transparent between peaks and zero axis).
      */
-    const renderContinuousLine = (lineColor: string, isCleanLayer: boolean) => {
+    const renderContinuousLine = (lineColor: string, isCleanLayer: boolean, collectOverlays: boolean) => {
       ctx.strokeStyle = lineColor;
       ctx.lineWidth = 1.0;
       ctx.lineCap = 'round';
@@ -244,8 +298,29 @@ export const ClipAudioWaveform: React.FC<ClipAudioWaveformProps> = React.memo(({
           }
         }
 
+        // Dynamic acoustic needle jitter
+        const noise = getMicroNoise(x, 57);
+        const spikeFactor = 0.85 + 0.15 * noise;
+
+        const scaledLinear = envelope * gainLinear;
+        const effectiveLinear = dynamicsEnabled ? Math.min(scaledLinear, limitLinear) : scaledLinear;
+
+        if (collectOverlays) {
+          if (effectiveLinear > 1.001) {
+            clippedColumns.push({
+              x,
+              outOff: Math.min(maxDisplayLinear, effectiveLinear * spikeFactor) * zeroDbfsHeight,
+            });
+          } else if (envelope > 1.001) {
+            recoveredColumns.push({
+              x,
+              rawOff: Math.min(maxDisplayLinear, envelope) * zeroDbfsHeight,
+            });
+          }
+        }
+
         // Silence clamp threshold: smooth handling for quiet regions down to center baseline
-        if (envelope <= 0.015) {
+        if (effectiveLinear <= 0.015) {
           if (isFirst) {
             ctx.moveTo(x, midY);
             isFirst = false;
@@ -255,14 +330,11 @@ export const ClipAudioWaveform: React.FC<ClipAudioWaveformProps> = React.memo(({
           continue;
         }
 
-        // Dynamic acoustic needle jitter
-        const noise = getMicroNoise(x, 57);
-        const spikeFactor = 0.85 + 0.15 * noise;
-        const amp = Math.min(1.0, envelope * spikeFactor);
+        const amp = Math.min(maxDisplayLinear, effectiveLinear * spikeFactor);
 
         // True Bipolar sample values: symmetrical crests above (+amp) and below (-amp) the center baseline
-        const yMin = midY - amp * usableH; // positive peak (upwards)
-        const yMax = midY + amp * usableH; // negative peak (downwards)
+        const yMin = midY - amp * zeroDbfsHeight; // positive peak (upwards)
+        const yMax = midY + amp * zeroDbfsHeight; // negative peak (downwards)
 
         if (isFirst) {
           ctx.moveTo(x, yMin);
@@ -280,16 +352,46 @@ export const ClipAudioWaveform: React.FC<ClipAudioWaveformProps> = React.memo(({
 
     if (noiseReductionEnabled) {
       // Background: Original raw audio oscillogram with subtle translucent opacity
-      renderContinuousLine('rgba(123, 136, 235, 0.25)', false);
+      renderContinuousLine('rgba(123, 136, 235, 0.25)', false, false);
       // Foreground: Clean denoised audio oscillogram in luminous emerald accent
-      renderContinuousLine('#10B981', true);
+      renderContinuousLine('#10B981', true, true);
     } else {
       // Single continuous polyline oscillogram in clean soft blue/lavender accent
-      renderContinuousLine(activeStrokeColor, false);
+      renderContinuousLine(activeStrokeColor, false, true);
+    }
+
+    // Recoverable >0 dBFS 32-bit float headroom ticks (cyan markers above 0 dBFS ceiling)
+    if (recoveredColumns.length > 0) {
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (const col of recoveredColumns) {
+        const extra = Math.max(1.5, col.rawOff - zeroDbfsHeight);
+        ctx.moveTo(col.x, midY - zeroDbfsHeight - extra);
+        ctx.lineTo(col.x, midY - zeroDbfsHeight);
+        ctx.moveTo(col.x, midY + zeroDbfsHeight);
+        ctx.lineTo(col.x, midY + zeroDbfsHeight + extra);
+      }
+      ctx.stroke();
+    }
+
+    // Post-gain clipping indicators (> 0 dBFS un-attenuated / un-limited)
+    if (clippedColumns.length > 0) {
+      ctx.strokeStyle = '#EF4444';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      for (const col of clippedColumns) {
+        const outOff = Math.max(zeroDbfsHeight + 1.5, col.outOff);
+        ctx.moveTo(col.x, midY - outOff);
+        ctx.lineTo(col.x, midY - zeroDbfsHeight);
+        ctx.moveTo(col.x, midY + zeroDbfsHeight);
+        ctx.lineTo(col.x, midY + outOff);
+      }
+      ctx.stroke();
     }
 
     ctx.restore();
-  }, [peaks, waveformStatus, widthPx, heightPx, color, strokeColor, baselineColor, inPointSeconds, durationSeconds, totalDurationSeconds, noiseReductionEnabled, reductionIntensityDb, sensitivity, visibleTimeRange, clipStartSec]);
+  }, [peaks, runtimeRev, waveformStatus, volumeDb, widthPx, heightPx, color, strokeColor, baselineColor, inPointSeconds, durationSeconds, totalDurationSeconds, noiseReductionEnabled, reductionIntensityDb, sensitivity, visibleTimeRange, clipStartSec, isFloatSource, highPassEnabled, highPassHz, dynamicsEnabled, ceilingDb]);
 
   // Volume Rubber-Banding Coordinate Helpers
   // Map dB (-60 to +12) to Y pixel coordinate: +12dB is at 4px, 0dB is ~middle-high, -60dB is at (heightPx - 4px)
@@ -425,6 +527,22 @@ export const ClipAudioWaveform: React.FC<ClipAudioWaveformProps> = React.memo(({
         height={heightPx}
         className="absolute top-0 bottom-0 pointer-events-none opacity-95"
       />
+
+      {/* Active Filter / Ceiling Badges reflected on timeline waveform */}
+      {(highPassEnabled || dynamicsEnabled) && heightPx >= 20 && (
+        <div className="absolute bottom-0.5 left-1.5 z-10 flex items-center gap-1 pointer-events-none">
+          {highPassEnabled && (
+            <span className="px-1 py-0 rounded text-[8px] font-mono font-bold bg-[#0D0E11]/85 text-[#38BDF8] border border-[#38BDF8]/30">
+              HPF {Math.round(highPassHz)}Hz
+            </span>
+          )}
+          {dynamicsEnabled && (
+            <span className="px-1 py-0 rounded text-[8px] font-mono font-bold bg-[#0D0E11]/85 text-[#10B981] border border-[#10B981]/30">
+              LIM {ceilingDb.toFixed(1)}dB
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Interactive Rubber-Band Volume Envelope SVG Overlay */}
       {clipId && (

@@ -53,9 +53,17 @@ import {
   WaveformChunkPayload,
   WaveformStatus,
   CameraTimeOffset,
+  FilmstripBatchReadyPayload,
+  FilmstripClipRequest,
 } from '../types/ipc';
 import { loadAudioBuffer, unlockAudioContext, purgeAudioBufferCache } from '../utils/audioMastering';
-import { setFilePoster, purgeFileFrameCaches } from '../utils/frameCacheService';
+import {
+  setFilePoster,
+  purgeFileFrameCaches,
+  setCachedFramesBatch,
+  ensureFilmstripEventListeners,
+} from '../utils/frameCacheService';
+import { getClipFloatAudioInfo } from '../utils/audioFloatUtils';
 import { BUILT_IN_FILTER_CATEGORIES, BUILT_IN_FILTER_PRESETS } from '../components/Filters/defaultPresets';
 
 export function computeCameraOffsetSeconds(offset: {
@@ -371,6 +379,28 @@ export async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>
     console.warn(`[Tauri IPC] ${cmd} warning:`, err);
     return null;
   }
+}
+
+/**
+ * Checks temp 5s filmstrip cache first and spawns background multiprocessing extraction
+ * for any missing clips without blocking UI or playback.
+ */
+export function triggerProjectFilmstrips(clips: FilmstripClipRequest[]): void {
+  if (!isTauri || !clips || clips.length === 0) return;
+  ensureFilmstripEventListeners();
+  tauriInvoke<FilmstripBatchReadyPayload[]>('ensure_project_filmstrips', { clips })
+    .then((batches) => {
+      if (!Array.isArray(batches)) return;
+      for (const b of batches) {
+        if (b?.filePath && b.frames?.length) {
+          setCachedFramesBatch(
+            b.filePath,
+            b.frames.map((f) => ({ timestampSec: f.timestampSec, imagePathOrUrl: f.imagePath }))
+          );
+        }
+      }
+    })
+    .catch(() => {});
 }
 
 /**
@@ -774,6 +804,11 @@ export interface TimelineState {
     excludeClipId?: string,
     zoom?: number
   ) => number;
+  calculateGroupSnappedDelta: (
+    groupClips: Array<{ id: string; initialStartTime: number }>,
+    rawTimeDelta: number,
+    zoom?: number
+  ) => number;
 
   historyPast: TimelineSnapshot[];
   historyFuture: TimelineSnapshot[];
@@ -784,7 +819,7 @@ export interface TimelineState {
   redo: () => void;
   canUndo: () => boolean;
   canRedo: () => boolean;
-  rippleDeleteClip: (clipId?: string) => void;
+  rippleDeleteClip: (clipId?: string | string[]) => void;
 
   saveProject: (asNewFile?: boolean) => Promise<boolean>;
   openProject: (pathOverride?: string) => Promise<boolean>;
@@ -846,6 +881,11 @@ export interface TimelineState {
   isNoiseModalOpen: boolean;
   noiseModalClipId: string | null;
   setIsNoiseModalOpen: (open: boolean, clipId?: string | null) => void;
+
+  // Advanced 32-Bit Float Audio Mastering Modal
+  isAdvancedAudioModalOpen: boolean;
+  advancedAudioClipId: string | null;
+  setIsAdvancedAudioModalOpen: (open: boolean, clipId?: string | null) => void;
 
   // Studio Workspace Layout & Resizing
   timelineHeightPct: number;
@@ -1406,6 +1446,14 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
     set({
       isNoiseModalOpen,
       noiseModalClipId: isNoiseModalOpen ? (noiseModalClipId ?? get().selectedClipId) : null,
+    }),
+
+  isAdvancedAudioModalOpen: false,
+  advancedAudioClipId: null,
+  setIsAdvancedAudioModalOpen: (isAdvancedAudioModalOpen, advancedAudioClipId = null) =>
+    set({
+      isAdvancedAudioModalOpen,
+      advancedAudioClipId: isAdvancedAudioModalOpen ? (advancedAudioClipId ?? get().selectedClipId) : null,
     }),
 
   // Studio Workspace Layout & Resizing
@@ -2169,6 +2217,12 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
                 height: metadata.height ?? prev.height,
                 framerate: metadata.framerate ?? prev.framerate,
                 sampleRate: metadata.sampleRate ?? prev.sampleRate,
+                channels: metadata.channels ?? prev.channels,
+                codec: metadata.codec ?? prev.codec,
+                audioCodec: metadata.audioCodec ?? prev.audioCodec,
+                audioSampleFormat: metadata.audioSampleFormat ?? prev.audioSampleFormat,
+                audioBitDepth: metadata.audioBitDepth ?? prev.audioBitDepth,
+                isFloatAudio: metadata.isFloatAudio ?? prev.isFloatAudio,
                 fileSizeBytes: metadata.fileSizeBytes ?? prev.fileSizeBytes,
                 thumbnailUrl: thumb,
                 hasGyroData: metadata.hasGyroData ?? prev.hasGyroData,
@@ -2190,6 +2244,11 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
               };
             }
             updatedAssets[targetIndex] = updatedAsset;
+            if (updatedAsset.mediaType === 'video' && updatedAsset.filePath && isTauri) {
+              triggerProjectFilmstrips([
+                { filePath: updatedAsset.filePath, durationSeconds: updatedAsset.durationSeconds },
+              ]);
+            }
           }
 
           const stillPending = updatedAssets.some((a) => a.isPendingIngest);
@@ -2608,7 +2667,12 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
         height: asset.height,
         framerate: asset.framerate,
         sampleRate: asset.sampleRate,
-        codec: asset.mediaType === 'audio' ? 'pcm_s24le' : 'h264_nvenc',
+        channels: asset.channels,
+        codec: asset.codec || (asset.mediaType === 'audio' ? asset.audioCodec || 'pcm_s24le' : 'h264_nvenc'),
+        audioCodec: asset.audioCodec,
+        audioSampleFormat: asset.audioSampleFormat,
+        audioBitDepth: asset.audioBitDepth,
+        isFloatAudio: asset.isFloatAudio,
         creationTime: asset.creationTime,
         hasGyroData: Boolean(asset.hasGyroData),
         gyroFormat: asset.gyroFormat,
@@ -2668,13 +2732,21 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
       };
     });
 
-    // Zero-cost fire-and-forget asynchronous waveform extraction trigger (< 1ms execution)
+    // Zero-cost fire-and-forget asynchronous waveform & 5s temp filmstrip trigger (< 1ms execution)
     if (isTauri && newClip.filePath) {
       tauriInvoke('start_background_waveform', {
         clipId: newClip.id,
         filePath: newClip.filePath,
         pointsPerSec: 25,
       }).catch(() => {});
+      if (newClip.mediaType === 'video') {
+        triggerProjectFilmstrips([
+          {
+            filePath: newClip.filePath,
+            durationSeconds: newClip.metadata?.durationSeconds || durSec,
+          },
+        ]);
+      }
     }
   },
 
@@ -2758,7 +2830,12 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
           height: asset.height,
           framerate: asset.framerate,
           sampleRate: asset.sampleRate,
-          codec: asset.mediaType === 'audio' ? 'pcm_s24le' : 'h264_nvenc',
+          channels: asset.channels,
+          codec: asset.codec || (asset.mediaType === 'audio' ? asset.audioCodec || 'pcm_s24le' : 'h264_nvenc'),
+          audioCodec: asset.audioCodec,
+          audioSampleFormat: asset.audioSampleFormat,
+          audioBitDepth: asset.audioBitDepth,
+          isFloatAudio: asset.isFloatAudio,
           creationTime: asset.creationTime,
           hasGyroData: Boolean(asset.hasGyroData),
           gyroFormat: asset.gyroFormat,
@@ -2796,6 +2873,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
     }));
 
     if (isTauri) {
+      const videoBatch: FilmstripClipRequest[] = [];
       newClipsCreated.forEach((c) => {
         if (c.filePath) {
           tauriInvoke('start_background_waveform', {
@@ -2803,8 +2881,17 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
             filePath: c.filePath,
             pointsPerSec: 25,
           }).catch(() => {});
+          if (c.mediaType === 'video') {
+            videoBatch.push({
+              filePath: c.filePath,
+              durationSeconds: c.metadata?.durationSeconds || c.durationSeconds,
+            });
+          }
         }
       });
+      if (videoBatch.length > 0) {
+        triggerProjectFilmstrips(videoBatch);
+      }
     }
   },
 
@@ -3656,6 +3743,9 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
     const actualStart = Math.max(0, startSec + inPoint);
     const np = targetClip.audioProcessing?.noiseProfile;
     const profilePath = np?.noiseProfilePath || null;
+    const useFloat32 =
+      targetClip.audioProcessing?.denoiseUseFloat32 ??
+      getClipFloatAudioInfo(targetClip, null, get().waveformData[targetClip.filePath]).isFloat;
 
     if (isTauri) {
       try {
@@ -3668,6 +3758,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
           sensitivity,
           smoothingBands,
           auditionNoise: auditionResidue,
+          useFloat32,
         });
         return res || null;
       } catch (e) {
@@ -3693,6 +3784,9 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
     const gs = np?.frequencySmoothingBands ?? 6;
     const residue = np?.auditionResidue ?? false;
     const profilePath = np?.noiseProfilePath || '';
+    const useFloat32 =
+      targetClip.audioProcessing?.denoiseUseFloat32 ??
+      getClipFloatAudioInfo(targetClip, null, get().waveformData[targetClip.filePath]).isFloat;
 
     if (isTauri) {
       try {
@@ -3703,6 +3797,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
           sensitivity: sens,
           smoothingBands: gs,
           auditionNoise: residue,
+          useFloat32,
         });
         if (outWav) {
           get().updateNoiseProfileSettings(clipId, {
@@ -5648,6 +5743,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
           };
           if (adjustments.volumeDb !== undefined) {
             updated.audioProcessing = {
+              ...(updated.audioProcessing || {}),
               gainDb: adjustments.volumeDb,
               pan: updated.audioProcessing?.pan ?? updated.pan ?? 0,
               bassGain: updated.audioProcessing?.bassGain ?? updated.bassGain ?? 0,
@@ -5884,6 +5980,67 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
     return Math.max(0, bestStart);
   },
 
+  calculateGroupSnappedDelta: (groupClips, rawTimeDelta, zoom) => {
+    if (groupClips.length === 0) return rawTimeDelta;
+
+    const groupMinStartTime = Math.min(...groupClips.map((c) => c.initialStartTime));
+    const minAllowedDelta = -groupMinStartTime;
+    const clampedRawDelta = Math.max(minAllowedDelta, rawTimeDelta);
+
+    const { tracks, playhead, isSnappingEnabled } = get();
+    if (!isSnappingEnabled) return clampedRawDelta;
+
+    const selectedIds = new Set(groupClips.map((c) => c.id));
+    const clipDurations = new Map<string, number>();
+
+    // Anchor points: 0.0s, playhead, and all unselected clip boundaries across all tracks
+    const snapPoints: number[] = [0.0, playhead];
+    for (const track of tracks) {
+      for (const clip of track.clips) {
+        if (selectedIds.has(clip.id)) {
+          clipDurations.set(clip.id, clip.durationSeconds || 10);
+          continue;
+        }
+        const s = clip.startPositionSeconds || 0;
+        const e = s + (clip.durationSeconds || 0);
+        snapPoints.push(s, e);
+      }
+    }
+
+    const thresholdPx = 10;
+    const effectiveZoom = zoom && zoom > 0 ? zoom : 50;
+    const thresholdSec = Math.max(0.08, thresholdPx / effectiveZoom);
+
+    let bestDelta = clampedRawDelta;
+    let minDiff = thresholdSec;
+
+    for (const gc of groupClips) {
+      const dur = clipDurations.get(gc.id) ?? 10;
+      const proposedStart = gc.initialStartTime + clampedRawDelta;
+      const proposedEnd = proposedStart + dur;
+
+      for (const point of snapPoints) {
+        // 1. Check group clip left edge snapping to point
+        const diffLeft = Math.abs(proposedStart - point);
+        const candidateDeltaLeft = point - gc.initialStartTime;
+        if (diffLeft < minDiff && candidateDeltaLeft >= minAllowedDelta - 1e-6) {
+          minDiff = diffLeft;
+          bestDelta = candidateDeltaLeft;
+        }
+
+        // 2. Check group clip right edge snapping to point
+        const diffRight = Math.abs(proposedEnd - point);
+        const candidateDeltaRight = point - (gc.initialStartTime + dur);
+        if (diffRight < minDiff && candidateDeltaRight >= minAllowedDelta - 1e-6) {
+          minDiff = diffRight;
+          bestDelta = candidateDeltaRight;
+        }
+      }
+    }
+
+    return Math.max(minAllowedDelta, bestDelta);
+  },
+
   historyPast: [],
   historyFuture: [],
   isDirty: false,
@@ -5983,27 +6140,55 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
   },
 
   rippleDeleteClip: (targetClipId) => {
-    const { selectedClipId } = get();
-    const clipId = targetClipId || selectedClipId;
-    if (!clipId) return;
+    const { selectedClipId, selectedClipIds } = get();
+    let targetIds: string[] = [];
+    if (Array.isArray(targetClipId)) {
+      targetIds = targetClipId.filter(Boolean);
+    } else if (typeof targetClipId === 'string' && targetClipId) {
+      if (selectedClipIds.length > 1 && selectedClipIds.includes(targetClipId)) {
+        targetIds = [...selectedClipIds];
+      } else {
+        targetIds = [targetClipId];
+      }
+    } else {
+      targetIds =
+        selectedClipIds.length > 0
+          ? [...selectedClipIds]
+          : selectedClipId
+          ? [selectedClipId]
+          : [];
+    }
+
+    if (targetIds.length === 0) return;
+    const targetSet = new Set(targetIds);
 
     get().pushHistory();
 
-    set((state) => ({
-      tracks: state.tracks.map((track) => {
-        const targetIdx = track.clips.findIndex((c) => c.id === clipId);
-        if (targetIdx === -1) return track;
+    set((state) => {
+      const actuallyDeleted = new Set<string>();
+      const updatedTracks = state.tracks.map((track) => {
+        if (track.locked || track.isLocked) return track;
 
-        const targetClip = track.clips[targetIdx];
-        const gapSec = targetClip.durationSeconds || 10;
-        const targetStart = targetClip.startPositionSeconds || 0;
+        const deletedOnTrack = track.clips
+          .filter((c) => targetSet.has(c.id))
+          .sort((a, b) => (a.startPositionSeconds || 0) - (b.startPositionSeconds || 0));
+
+        if (deletedOnTrack.length === 0) return track;
+        deletedOnTrack.forEach((c) => actuallyDeleted.add(c.id));
 
         const updatedClips = track.clips
-          .filter((c) => c.id !== clipId)
+          .filter((c) => !targetSet.has(c.id))
           .map((c) => {
             const cStart = c.startPositionSeconds || 0;
-            if (cStart > targetStart) {
-              const shiftedStart = Math.max(0, cStart - gapSec);
+            let shiftSec = 0;
+            for (const del of deletedOnTrack) {
+              const dStart = del.startPositionSeconds || 0;
+              if (cStart > dStart + 0.0001) {
+                shiftSec += del.durationSeconds || 10;
+              }
+            }
+            if (shiftSec > 0) {
+              const shiftedStart = Math.max(0, cStart - shiftSec);
               return {
                 ...c,
                 startPositionSeconds: shiftedStart,
@@ -6021,10 +6206,24 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
               ? Math.min(...updatedClips.map((c) => c.startPositionSeconds ?? 0))
               : 0,
         };
-      }),
-      selectedClipId: null,
-      isDirty: true,
-    }));
+      });
+
+      const remainingSelection = state.selectedClipIds.filter((id) => !actuallyDeleted.has(id));
+      const nextPrimaryId =
+        state.selectedClipId && !actuallyDeleted.has(state.selectedClipId)
+          ? state.selectedClipId
+          : remainingSelection[0] ?? null;
+
+      return {
+        tracks: updatedTracks,
+        transitions: (state.transitions || []).filter(
+          (t) => !actuallyDeleted.has(t.fromClipId) && !actuallyDeleted.has(t.toClipId)
+        ),
+        selectedClipId: nextPrimaryId,
+        selectedClipIds: remainingSelection,
+        isDirty: true,
+      };
+    });
   },
 
   setProjectName: (name: string) => {
@@ -6211,6 +6410,36 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
       historyFuture: [],
     });
     updateAppTitle(resolvedName, false, filePath);
+
+    // Check temp 5s filmstrip cache immediately across all video clips/assets; generate any missing ones via multiprocessing
+    if (isTauri) {
+      const filmstripRequests: FilmstripClipRequest[] = [];
+      const seen = new Set<string>();
+      for (const track of data.timeline.tracks || []) {
+        if ((track.trackType || track.type) !== 'video') continue;
+        for (const c of track.clips || []) {
+          if (c.filePath && !seen.has(c.filePath)) {
+            seen.add(c.filePath);
+            filmstripRequests.push({
+              filePath: c.filePath,
+              durationSeconds: c.metadata?.durationSeconds || c.durationSeconds,
+            });
+          }
+        }
+      }
+      for (const a of data.mediaPool.assets || []) {
+        if (a.mediaType === 'video' && a.filePath && !seen.has(a.filePath)) {
+          seen.add(a.filePath);
+          filmstripRequests.push({
+            filePath: a.filePath,
+            durationSeconds: a.durationSeconds,
+          });
+        }
+      }
+      if (filmstripRequests.length > 0) {
+        triggerProjectFilmstrips(filmstripRequests);
+      }
+    }
   },
 
   checkCrashRecovery: async () => {

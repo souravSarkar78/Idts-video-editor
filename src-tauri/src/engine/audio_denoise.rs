@@ -361,6 +361,7 @@ pub fn preview_spectral_denoise(
     sensitivity: Option<f32>,
     smoothing_bands: Option<u32>,
     output_mode: Option<String>,
+    use_float32: Option<bool>,
 ) -> Result<String, String> {
     let clean_path = normalize_path(&source_path);
     let p = Path::new(&clean_path);
@@ -377,6 +378,7 @@ pub fn preview_spectral_denoise(
     let sens = sensitivity.unwrap_or(6.0).clamp(0.5, 12.0);
     let gs = smoothing_bands.unwrap_or(6).clamp(0, 15);
     let mode = output_mode.unwrap_or_else(|| "o".to_string());
+    let float32 = use_float32.unwrap_or(false);
 
     let cache_dir = get_noise_profile_dir()?.join("previews");
     let _ = fs::create_dir_all(&cache_dir);
@@ -395,6 +397,7 @@ pub fn preview_spectral_denoise(
     ((sens * 10.0) as i64).hash(&mut hasher);
     gs.hash(&mut hasher);
     mode.hash(&mut hasher);
+    float32.hash(&mut hasher);
     custom_bn.hash(&mut hasher);
     let hash = format!("{:x}", hasher.finish());
 
@@ -405,6 +408,7 @@ pub fn preview_spectral_denoise(
 
     let filter = build_spectral_filter_chain(custom_bn.as_deref(), red_db, sens, gs, &mode);
 
+    let sample_codec = if float32 { "pcm_f32le" } else { "pcm_s16le" };
     let mut cmd = StdCommand::new(&ffmpeg_bin);
     cmd.args([
         "-y",
@@ -422,6 +426,8 @@ pub fn preview_spectral_denoise(
         "48000",
         "-ac",
         "2",
+        "-c:a",
+        sample_codec,
         out_wav.to_str().unwrap_or("preview.wav"),
     ]);
     cmd.stdout(Stdio::null());
@@ -455,6 +461,7 @@ pub fn apply_spectral_denoise(
     sensitivity: Option<f32>,
     smoothing_bands: Option<u32>,
     output_mode: Option<String>,
+    use_float32: Option<bool>,
 ) -> Result<String, String> {
     let clean_path = normalize_path(&input_path);
     let p = Path::new(&clean_path);
@@ -473,6 +480,7 @@ pub fn apply_spectral_denoise(
     let sens = sensitivity.unwrap_or(6.0).clamp(0.5, 12.0);
     let gs = smoothing_bands.unwrap_or(6).clamp(0, 15);
     let mode = output_mode.unwrap_or_else(|| "o".to_string());
+    let float32 = use_float32.unwrap_or(false);
 
     let custom_info = load_custom_band_noise(Some(&profile_path));
     let custom_bn = custom_info.map(|(bn, _)| bn);
@@ -487,6 +495,7 @@ pub fn apply_spectral_denoise(
         ((sens * 10.0) as i64).hash(&mut hasher);
         gs.hash(&mut hasher);
         mode.hash(&mut hasher);
+        float32.hash(&mut hasher);
         custom_bn.hash(&mut hasher);
         hasher.finish()
     });
@@ -497,6 +506,7 @@ pub fn apply_spectral_denoise(
     }
 
     let filter = build_spectral_filter_chain(custom_bn.as_deref(), red_db, sens, gs, &mode);
+    let sample_codec = if float32 { "pcm_f32le" } else { "pcm_s16le" };
 
     let mut cmd = StdCommand::new(&ffmpeg_bin);
     cmd.args([
@@ -510,6 +520,8 @@ pub fn apply_spectral_denoise(
         "48000",
         "-ac",
         "2",
+        "-c:a",
+        sample_codec,
         out_wav.to_str().unwrap_or("denoised.wav"),
     ]);
     cmd.stdout(Stdio::null());

@@ -50,7 +50,7 @@ pub fn extract_audio_peaks(file_path: &str, points_per_sec: usize) -> Result<Vec
     let cache_dir = crate::engine::thumbnail::get_preview_cache_dir();
     let _ = std::fs::create_dir_all(&cache_dir);
     let hash_val = compute_audio_hash(file_path, points_per_sec);
-    let disk_cache_file = cache_dir.join(format!("wf_{:016x}.bin", hash_val));
+    let disk_cache_file = cache_dir.join(format!("wf_{:016x}_f32.bin", hash_val));
 
     // 2. Check disk cache before executing FFmpeg
     if disk_cache_file.exists() {
@@ -135,7 +135,7 @@ pub fn extract_audio_peaks(file_path: &str, points_per_sec: usize) -> Result<Vec
                 current_window_max = current_window_max.max(val.abs());
                 samples_in_window += 1;
                 if samples_in_window >= window_size {
-                    peaks.push(current_window_max.min(1.0));
+                    peaks.push(if current_window_max.is_finite() { current_window_max } else { 0.0 });
                     current_window_max = 0.0;
                     samples_in_window = 0;
                 }
@@ -150,10 +150,12 @@ pub fn extract_audio_peaks(file_path: &str, points_per_sec: usize) -> Result<Vec
 
         for chunk in data_to_process[..full_samples * 4].chunks_exact(4) {
             let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            current_window_max = current_window_max.max(val.abs());
+            if val.is_finite() {
+                current_window_max = current_window_max.max(val.abs());
+            }
             samples_in_window += 1;
             if samples_in_window >= window_size {
-                peaks.push(current_window_max.min(1.0));
+                peaks.push(if current_window_max.is_finite() { current_window_max } else { 0.0 });
                 current_window_max = 0.0;
                 samples_in_window = 0;
             }
@@ -165,7 +167,7 @@ pub fn extract_audio_peaks(file_path: &str, points_per_sec: usize) -> Result<Vec
     }
 
     if samples_in_window > 0 {
-        peaks.push(current_window_max.min(1.0));
+        peaks.push(if current_window_max.is_finite() { current_window_max } else { 0.0 });
     }
 
     let _ = child.wait();

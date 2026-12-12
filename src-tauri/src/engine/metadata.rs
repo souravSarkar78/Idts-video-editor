@@ -20,6 +20,9 @@ struct FFprobeStream {
     avg_frame_rate: Option<String>,
     sample_rate: Option<String>,
     channels: Option<u16>,
+    sample_fmt: Option<String>,
+    bits_per_raw_sample: Option<String>,
+    bits_per_sample: Option<u16>,
     duration: Option<String>,
     tags: Option<serde_json::Value>,
 }
@@ -93,6 +96,75 @@ pub fn parse_fractional_fps(fps_str: &str) -> Option<f64> {
     } else {
         fps_str.trim().parse::<f64>().ok()
     }
+}
+
+/// Populates standardized audio stream metadata including true 32-bit float PCM detection.
+pub fn populate_audio_stream_metadata(
+    metadata: &mut ClipMetadata,
+    codec_name: Option<&str>,
+    codec_tag_string: Option<&str>,
+    sample_fmt: Option<&str>,
+    bits_per_raw_sample: Option<&str>,
+    bits_per_sample: Option<u16>,
+    sample_rate_str: Option<&str>,
+    channels: Option<u16>,
+) {
+    if let Some(sr_str) = sample_rate_str {
+        metadata.sample_rate = sr_str.trim().parse::<u32>().ok();
+    }
+    metadata.channels = channels;
+
+    if let Some(cn) = codec_name {
+        let trimmed = cn.trim();
+        if !trimmed.is_empty() {
+            metadata.audio_codec = Some(trimmed.to_string());
+            if metadata.codec.is_none() {
+                metadata.codec = Some(trimmed.to_string());
+            }
+        }
+    }
+
+    if let Some(fmt) = sample_fmt {
+        let trimmed = fmt.trim();
+        if !trimmed.is_empty() {
+            metadata.audio_sample_format = Some(trimmed.to_string());
+        }
+    }
+
+    let raw_bits = bits_per_raw_sample
+        .and_then(|b| b.trim().parse::<u16>().ok())
+        .filter(|&b| b > 0)
+        .or_else(|| bits_per_sample.filter(|&b| b > 0));
+
+    let codec_lower = codec_name.unwrap_or("").trim().to_ascii_lowercase();
+    let tag_lower = codec_tag_string.unwrap_or("").trim().to_ascii_lowercase();
+    let fmt_lower = sample_fmt.unwrap_or("").trim().to_ascii_lowercase();
+
+    let inferred_bits = raw_bits.or_else(|| {
+        if codec_lower.contains("f64") || fmt_lower.starts_with("dbl") {
+            Some(64)
+        } else if codec_lower.contains("f32") || codec_lower.contains("fl32") || codec_lower.contains("s32") {
+            Some(32)
+        } else if codec_lower.contains("s24") {
+            Some(24)
+        } else if codec_lower.contains("s16") {
+            Some(16)
+        } else {
+            None
+        }
+    });
+    metadata.audio_bit_depth = inferred_bits;
+
+    // Distinguish uncompressed floating-point PCM (e.g. DJI Mic pcm_f32le, IEEE Float WAV tag [3][0][0][0])
+    // from lossy codecs like AAC/MP3 whose decoders merely output `fltp`.
+    let is_float_pcm = codec_lower.starts_with("pcm_f32")
+        || codec_lower.starts_with("pcm_f64")
+        || codec_lower == "fl32"
+        || codec_lower == "fl64"
+        || tag_lower == "[3][0][0][0]"
+        || tag_lower == "0x0003"
+        || (codec_lower.contains("pcm") && (fmt_lower == "flt" || fmt_lower == "fltp" || fmt_lower == "dbl"));
+    metadata.is_float_audio = Some(is_float_pcm);
 }
 
 /// Probes a media file using ffprobe and extracts comprehensive container and stream metadata.
@@ -199,15 +271,16 @@ pub fn probe_media_file(file_path: &str) -> Result<ClipMetadata, String> {
         // Find primary audio stream
         let audio_stream = streams.iter().find(|s| s.codec_type.as_deref() == Some("audio"));
         if let Some(a) = audio_stream {
-            if let Some(sr_str) = &a.sample_rate {
-                metadata.sample_rate = sr_str.trim().parse::<u32>().ok();
-            }
-            metadata.channels = a.channels;
-
-            // If file is audio-only (no video codec), set audio codec
-            if metadata.codec.is_none() {
-                metadata.codec = a.codec_name.clone();
-            }
+            populate_audio_stream_metadata(
+                &mut metadata,
+                a.codec_name.as_deref(),
+                None,
+                a.sample_fmt.as_deref(),
+                a.bits_per_raw_sample.as_deref(),
+                a.bits_per_sample,
+                a.sample_rate.as_deref(),
+                a.channels,
+            );
 
             // Fallback duration from audio stream if still missing
             if metadata.duration_seconds <= 0.0 {
@@ -243,5 +316,37 @@ mod tests {
         assert_eq!(parse_fractional_fps("24/1"), Some(24.0));
         assert_eq!(parse_fractional_fps("0/0"), None);
         assert_eq!(parse_fractional_fps(""), None);
+    }
+
+    #[test]
+    fn test_populate_audio_stream_metadata_float_detection() {
+        let mut dji_meta = ClipMetadata::default();
+        populate_audio_stream_metadata(
+            &mut dji_meta,
+            Some("pcm_f32le"),
+            Some("[3][0][0][0]"),
+            Some("flt"),
+            Some("32"),
+            Some(32),
+            Some("48000"),
+            Some(1),
+        );
+        assert_eq!(dji_meta.is_float_audio, Some(true));
+        assert_eq!(dji_meta.audio_bit_depth, Some(32));
+        assert_eq!(dji_meta.audio_codec.as_deref(), Some("pcm_f32le"));
+
+        let mut aac_meta = ClipMetadata::default();
+        populate_audio_stream_metadata(
+            &mut aac_meta,
+            Some("aac"),
+            Some("mp4a"),
+            Some("fltp"),
+            None,
+            None,
+            Some("48000"),
+            Some(2),
+        );
+        assert_eq!(aac_meta.is_float_audio, Some(false));
+        assert_eq!(aac_meta.audio_codec.as_deref(), Some("aac"));
     }
 }

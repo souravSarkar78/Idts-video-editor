@@ -62,6 +62,9 @@ export const MediaPool: React.FC = () => {
     deleteMediaBatch,
     selectedAssetId,
     selectAsset,
+    selectedClipId,
+    selectedClipIds,
+    selectedTransitionId,
     setDraggedAsset,
     setActiveDragAsset,
     addAssetToTrack,
@@ -96,6 +99,9 @@ export const MediaPool: React.FC = () => {
       deleteMediaBatch: state.deleteMediaBatch,
       selectedAssetId: state.selectedAssetId,
       selectAsset: state.selectAsset,
+      selectedClipId: state.selectedClipId,
+      selectedClipIds: state.selectedClipIds,
+      selectedTransitionId: state.selectedTransitionId,
       setDraggedAsset: state.setDraggedAsset,
       setActiveDragAsset: state.setActiveDragAsset,
       addAssetToTrack: state.addAssetToTrack,
@@ -146,7 +152,9 @@ export const MediaPool: React.FC = () => {
     } catch {}
   };
 
-  // Virtual Scrolling State
+  // Virtual Scrolling & Panel Focus State
+  const mediaPoolRootRef = useRef<HTMLDivElement>(null);
+  const isMediaPoolActiveRef = useRef<boolean>(false);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [containerWidth, setContainerWidth] = useState(400);
@@ -371,10 +379,48 @@ export const MediaPool: React.FC = () => {
     setDeletionModal(null);
   };
 
-  // Keyboard Delete / Backspace Hook for Media Pool Selection
+  // Track whether the user is actively focused/interacting inside the Media Pool panel
+  useEffect(() => {
+    const handlePointerOrFocus = (e: Event) => {
+      if (activeTab !== 'media' || !mediaPoolRootRef.current) {
+        isMediaPoolActiveRef.current = false;
+        return;
+      }
+      const target = e.target as Node | null;
+      isMediaPoolActiveRef.current = Boolean(target && mediaPoolRootRef.current.contains(target));
+    };
+    window.addEventListener('pointerdown', handlePointerOrFocus, true);
+    window.addEventListener('focusin', handlePointerOrFocus, true);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerOrFocus, true);
+      window.removeEventListener('focusin', handlePointerOrFocus, true);
+    };
+  }, [activeTab]);
+
+  // Clear Media Pool keyboard focus whenever a timeline clip or transition is selected
+  useEffect(() => {
+    if (selectedClipId || selectedClipIds.length > 0 || selectedTransitionId) {
+      isMediaPoolActiveRef.current = false;
+    }
+  }, [selectedClipId, selectedClipIds, selectedTransitionId]);
+
+  // Keyboard Delete / Backspace Hook for Media Pool Selection (only when Media Pool panel is active)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (selectedMediaIds.size === 0) return;
+      if (activeTab !== 'media') return;
+      if (!isMediaPoolActiveRef.current) return;
+      if (selectedMediaIds.size === 0 || deletionModal) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+
+      const timelineState = useTimelineStore.getState();
+      if (
+        timelineState.isNoiseModalOpen ||
+        timelineState.isSyncModalOpen ||
+        timelineState.isAdvancedAudioModalOpen
+      ) {
+        return;
+      }
+
       const target = (document.activeElement || e.target) as HTMLElement | null;
       if (
         target &&
@@ -384,12 +430,14 @@ export const MediaPool: React.FC = () => {
       }
       if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         initiateMediaDeletion(Array.from(selectedMediaIds));
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedMediaIds, assets, tracks]);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [activeTab, selectedMediaIds, deletionModal, assets, tracks]);
 
   // Filter assets based on active bin, search, and type
   const filteredAssets = assets.filter((asset) => {
@@ -665,7 +713,10 @@ export const MediaPool: React.FC = () => {
   const bottomListSpacer = Math.max(0, (totalListRows - endListRow) * listRowHeight);
 
   return (
-    <div className="flex-1 flex flex-col overflow-hidden bg-[#14161B] border-r border-[#222630] select-none">
+    <div
+      ref={mediaPoolRootRef}
+      className="flex-1 flex flex-col overflow-hidden bg-[#14161B] border-r border-[#222630] select-none"
+    >
       <div className="flex-1 flex overflow-hidden">
         {/* Hidden File Inputs for Web Fallback Action */}
         <input

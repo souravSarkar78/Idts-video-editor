@@ -70,7 +70,7 @@ pub fn get_cached_waveform(file_path: &str, points_per_sec: usize) -> Option<Vec
     // 2. Disk cache check
     let cache_dir = get_waveform_cache_dir();
     let hash = compute_media_waveform_hash(file_path, points_per_sec);
-    let disk_file = cache_dir.join(format!("{:016x}.peaks", hash));
+    let disk_file = cache_dir.join(format!("{:016x}_f32.peaks", hash));
 
     if disk_file.exists() {
         if let Ok(bytes) = std::fs::read(&disk_file) {
@@ -241,7 +241,8 @@ fn extract_and_stream_waveform_chunks(
                 current_window_max = current_window_max.max(val.abs());
                 samples_in_window += 1;
                 if samples_in_window >= window_size {
-                    let peak = current_window_max.min(1.0);
+                    // Preserve > 1.0 linear amplitudes for 32-bit float headroom inspection.
+                    let peak = if current_window_max.is_finite() { current_window_max } else { 0.0 };
                     current_chunk.push(peak);
                     all_peaks.push(peak);
                     current_window_max = 0.0;
@@ -258,10 +259,12 @@ fn extract_and_stream_waveform_chunks(
 
         for chunk in data_to_process[..full_samples * 4].chunks_exact(4) {
             let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            current_window_max = current_window_max.max(val.abs());
+            if val.is_finite() {
+                current_window_max = current_window_max.max(val.abs());
+            }
             samples_in_window += 1;
             if samples_in_window >= window_size {
-                let peak = current_window_max.min(1.0);
+                let peak = if current_window_max.is_finite() { current_window_max } else { 0.0 };
                 current_chunk.push(peak);
                 all_peaks.push(peak);
                 current_window_max = 0.0;
@@ -291,7 +294,7 @@ fn extract_and_stream_waveform_chunks(
     }
 
     if samples_in_window > 0 {
-        let peak = current_window_max.min(1.0);
+        let peak = if current_window_max.is_finite() { current_window_max } else { 0.0 };
         current_chunk.push(peak);
         all_peaks.push(peak);
     }
@@ -321,7 +324,7 @@ fn extract_and_stream_waveform_chunks(
     let cache_dir = get_waveform_cache_dir();
     let _ = std::fs::create_dir_all(&cache_dir);
     let hash = compute_media_waveform_hash(file_path, points_per_sec);
-    let disk_file = cache_dir.join(format!("{:016x}.peaks", hash));
+    let disk_file = cache_dir.join(format!("{:016x}_f32.peaks", hash));
 
     let mut write_bytes = Vec::with_capacity(all_peaks.len() * 4);
     for p in &all_peaks {

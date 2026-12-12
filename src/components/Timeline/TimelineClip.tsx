@@ -17,6 +17,12 @@ import { ClipAudioWaveform } from './ClipAudioWaveform';
 import { ClipVideoFilmstrip } from './ClipVideoFilmstrip';
 import { formatTimecode } from '../../utils/timecode';
 import { getNearestCachedFrame } from '../../utils/frameCacheService';
+import { useTimelineStore } from '../../store/timelineStore';
+import {
+  analyzeWaveformHeadroom,
+  getClipFloatAudioInfo,
+  subscribeRuntimeFloatDetection,
+} from '../../utils/audioFloatUtils';
 
 export interface TimelineClipProps {
   clip: Clip;
@@ -95,6 +101,37 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
       (clip.name && clip.name.toLowerCase().includes('adjustment layer'))
     );
 
+    const clipWaveformPeaks = useTimelineStore((state) => state.waveformData[clip.filePath]);
+    const setIsAdvancedAudioModalOpen = useTimelineStore((state) => state.setIsAdvancedAudioModalOpen);
+    const [, setFloatDetectRev] = React.useState(0);
+
+    React.useEffect(() => {
+      return subscribeRuntimeFloatDetection(() => setFloatDetectRev((r) => r + 1));
+    }, []);
+
+    const floatAudioInfo = getClipFloatAudioInfo(clip, null, clipWaveformPeaks);
+    const ap = clip.audioProcessing;
+    const clipVolDb = clip.volumeDb ?? ap?.gainDb ?? 0;
+    const headroomAnalysis = analyzeWaveformHeadroom(
+      clipWaveformPeaks,
+      clipVolDb,
+      Boolean(ap?.dynamicsEnabled),
+      ap?.ceilingDb ?? -1.0
+    );
+    const floatTooltipText = [
+      `32-BIT FLOAT (${floatAudioInfo.codec || 'pcm_f32le'}${floatAudioInfo.sampleRate ? ` · ${(floatAudioInfo.sampleRate / 1000).toFixed(1)} kHz` : ''})`,
+      '>0 dBFS headroom preserved in float decode & Gain attenuation.',
+      !headroomAnalysis.isSafeForAac
+        ? 'Warning: Peaks still exceed 0 dBFS and will clamp on final AAC export unless attenuated or limited.'
+        : 'Output peaks sit safely <= 0 dBFS for AAC export.',
+      ap?.noiseProfile?.noiseReductionEnabled && ap?.denoiseUseFloat32 === false
+        ? 'Caution: 16-bit offline Spectral Denoise (pcm_s16le) can clamp >0 dBFS peaks.'
+        : null,
+      'Click to open Advanced Audio Mastering.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
     // Off-screen culling: When zoomed in, skip mounting heavy filmstrips & canvas waveforms for clips far outside viewport
     const isOffscreen = visibleTimeRange
       ? (startSec + durSec < visibleTimeRange.startSec - 0.5) || (startSec > visibleTimeRange.endSec + 0.5)
@@ -163,7 +200,6 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
             );
           }
         }}
-        title={`Clip: ${clip.name}\nPath: ${clip.filePath}\nStart: ${formatTimecode(startSec, fps)}\nDuration: ${durSec.toFixed(2)}s\nOffset: ${clip.syncDeltaSeconds !== undefined ? `+${clip.syncDeltaSeconds.toFixed(2)}s` : '0.00s'}`}
         style={{
           left: `${leftPx}px`,
           width: `${Math.max(widthPx, 24)}px`,
@@ -269,9 +305,12 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
                     filePath={clip.filePath}
                     widthPx={widthPx}
                     heightPx={Math.max(22, trackHeight - Math.min(32, Math.max(18, Math.round(trackHeight * 0.32))) - 8)}
-                    inPointSeconds={clip.inPointSeconds || 0}
+                    inPointSeconds={clip.inPointSeconds ?? (clip.sourceOffsetMs ? clip.sourceOffsetMs / 1000 : 0)}
                     durationSeconds={durSec}
-                    totalDurationSeconds={clip.metadata?.durationSeconds || durSec}
+                    totalDurationSeconds={
+                      clip.metadata?.durationSeconds ||
+                      ((clip.inPointSeconds ?? (clip.sourceOffsetMs ? clip.sourceOffsetMs / 1000 : 0)) + durSec)
+                    }
                     fps={fps}
                     visibleTimeRange={visibleTimeRange}
                     clipStartSec={startSec}
@@ -342,9 +381,28 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
                   className="relative bg-[#0A0D14] border-t border-[#222630] overflow-hidden select-none"
                   title="Attached Audio Subtrack (Right-click to Extract Audio)"
                 >
-                  <div className="absolute left-1.5 top-0 bottom-0 flex items-center gap-1 z-10 pointer-events-none text-[8px] font-mono font-bold text-[#38BDF8]/80">
+                  <div className="absolute left-1.5 top-0 bottom-0 flex items-center gap-1 z-20 pointer-events-none text-[8px] font-mono font-bold text-[#38BDF8]/80">
                     <Volume2 size={9} />
                     <span>{clip.audioProcessing?.noiseProfile?.noiseReductionEnabled ? 'Audio (Clean)' : 'Audio'}</span>
+                    {floatAudioInfo.isFloat && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectClip(clip.id, false);
+                          setIsAdvancedAudioModalOpen(true, clip.id);
+                        }}
+                        title={floatTooltipText}
+                        className={`pointer-events-auto cursor-pointer px-1 py-0 rounded border text-[8px] font-mono font-bold leading-tight transition-colors ${
+                          !headroomAnalysis.isSafeForAac
+                            ? 'bg-amber-500/20 border-amber-400/60 text-amber-300'
+                            : 'bg-[#38BDF8]/20 border-[#38BDF8]/50 text-[#38BDF8] hover:bg-[#38BDF8]/30'
+                        }`}
+                      >
+                        32-BIT FLOAT
+                      </button>
+                    )}
                   </div>
                   <ClipAudioWaveform
                     filePath={
@@ -369,6 +427,11 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
                     sensitivity={clip.audioProcessing?.noiseProfile?.sensitivity}
                     visibleTimeRange={visibleTimeRange}
                     clipStartSec={startSec}
+                    isFloatSource={floatAudioInfo.isFloat}
+                    highPassEnabled={Boolean(ap?.highPassEnabled)}
+                    highPassHz={ap?.highPassHz}
+                    dynamicsEnabled={Boolean(ap?.dynamicsEnabled)}
+                    ceilingDb={ap?.ceilingDb}
                   />
                 </div>
               </div>
@@ -379,9 +442,12 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
                   filePath={clip.filePath}
                   widthPx={widthPx}
                   heightPx={Math.max(28, trackHeight - 8)}
-                  inPointSeconds={clip.inPointSeconds || 0}
+                  inPointSeconds={clip.inPointSeconds ?? (clip.sourceOffsetMs ? clip.sourceOffsetMs / 1000 : 0)}
                   durationSeconds={durSec}
-                  totalDurationSeconds={clip.metadata?.durationSeconds || durSec}
+                  totalDurationSeconds={
+                    clip.metadata?.durationSeconds ||
+                    ((clip.inPointSeconds ?? (clip.sourceOffsetMs ? clip.sourceOffsetMs / 1000 : 0)) + durSec)
+                  }
                   fps={fps}
                   visibleTimeRange={visibleTimeRange}
                   clipStartSec={startSec}
@@ -450,7 +516,26 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
                   <Mic size={10} className="text-[#F59E0B]" />
                   <span className="truncate bg-black/60 px-1.5 py-0.5 rounded backdrop-blur-xs">{clip.name}</span>
                 </div>
-                <div className="flex items-center gap-1 shrink-0">
+                <div className="flex items-center gap-1 shrink-0 pointer-events-auto">
+                  {floatAudioInfo.isFloat && (
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectClip(clip.id, false);
+                        setIsAdvancedAudioModalOpen(true, clip.id);
+                      }}
+                      title={floatTooltipText}
+                      className={`px-1.5 py-0.2 rounded text-[9px] font-mono font-bold border shadow-xs cursor-pointer transition-colors ${
+                        !headroomAnalysis.isSafeForAac
+                          ? 'bg-amber-500/20 border-amber-400/60 text-amber-300 hover:bg-amber-500/30'
+                          : 'bg-[#38BDF8]/20 border-[#38BDF8]/50 text-[#38BDF8] hover:bg-[#38BDF8]/30'
+                      }`}
+                    >
+                      32-BIT FLOAT
+                    </button>
+                  )}
                   {clip.speedProfile && clip.speedProfile.speedMultiplier !== 1.0 && (
                     <div
                       className="flex items-center px-1.5 py-0.2 rounded text-[9px] font-mono font-bold bg-[#F59E0B]/90 text-[#0D0E11] shadow-xs"
@@ -496,6 +581,11 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
                   sensitivity={clip.audioProcessing?.noiseProfile?.sensitivity}
                   visibleTimeRange={visibleTimeRange}
                   clipStartSec={startSec}
+                  isFloatSource={floatAudioInfo.isFloat}
+                  highPassEnabled={Boolean(ap?.highPassEnabled)}
+                  highPassHz={ap?.highPassHz}
+                  dynamicsEnabled={Boolean(ap?.dynamicsEnabled)}
+                  ceilingDb={ap?.ceilingDb}
                 />
               </div>
             </div>
@@ -662,7 +752,7 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
         </div>
 
         {/* FLOATING HOVER CARD: Displays Full Filename and Detailed Clip Metrics on Hover */}
-        <div className="absolute bottom-full left-0 mb-2 hidden group-hover:flex flex-col gap-1 w-64 p-2.5 rounded-lg bg-[#0C0E12]/95 backdrop-blur-md border border-[#38BDF8]/60 shadow-[0_4px_24px_rgba(0,0,0,0.85)] pointer-events-none z-50 text-[11px]">
+        <div className="absolute bottom-full left-0 mb-2 flex opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-75 delay-75 flex-col gap-1 w-64 p-2.5 rounded-lg bg-[#0B0E14]/95 backdrop-blur-md border border-[#38BDF8]/50 shadow-[0_8px_28px_rgba(0,0,0,0.88)] pointer-events-none z-50 text-[11px]">
           {/* Cached Frame Preview (0 CPU/GPU resource overhead) */}
           {isVideo && (
             <div className="w-full h-24 rounded bg-[#0A0C10] overflow-hidden border border-[#222630] mb-1 relative flex items-center justify-center">
@@ -723,6 +813,7 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
       prevProps.clip.hasProxy === nextProps.clip.hasProxy &&
       prevProps.clip.stabilizationProfile === nextProps.clip.stabilizationProfile &&
       prevProps.clip.audioProcessing === nextProps.clip.audioProcessing &&
+      prevProps.clip.metadata === nextProps.clip.metadata &&
       prevProps.isSelected === nextProps.isSelected &&
       prevProps.isDragging === nextProps.isDragging &&
       prevProps.isExternalDragging === nextProps.isExternalDragging &&

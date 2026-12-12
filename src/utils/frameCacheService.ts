@@ -4,6 +4,8 @@
  * Reuses frames to prevent redundant GPU/CPU resource utilization when hovering or scrubbing.
  */
 
+import { FilmstripBatchReadyPayload, FilmstripFrameReadyPayload } from '../types/ipc';
+
 // Global key-value cache: `${filePath}@${timeBucket}` -> dataURL
 export const frameCache = new Map<string, string>();
 
@@ -46,26 +48,33 @@ export function resolveLocalAssetSrc(raw?: string | null): string | null {
   return raw;
 }
 
+export function normalizeFramePathKey(filePath?: string | null): string {
+  if (!filePath) return '';
+  return filePath.trim().replace(/\\/g, '/').toLowerCase();
+}
+
 export function subscribeFrameCache(filePath: string, listener: () => void): () => void {
-  if (!filePath) return () => {};
-  let listeners = frameCacheListeners.get(filePath);
+  const norm = normalizeFramePathKey(filePath);
+  if (!norm) return () => {};
+  let listeners = frameCacheListeners.get(norm);
   if (!listeners) {
     listeners = new Set();
-    frameCacheListeners.set(filePath, listeners);
+    frameCacheListeners.set(norm, listeners);
   }
   listeners.add(listener);
   return () => {
-    const current = frameCacheListeners.get(filePath);
+    const current = frameCacheListeners.get(norm);
     if (!current) return;
     current.delete(listener);
     if (current.size === 0) {
-      frameCacheListeners.delete(filePath);
+      frameCacheListeners.delete(norm);
     }
   };
 }
 
 function notifyFrameCache(filePath: string): void {
-  const listeners = frameCacheListeners.get(filePath);
+  const norm = normalizeFramePathKey(filePath);
+  const listeners = frameCacheListeners.get(norm);
   if (!listeners) return;
   listeners.forEach((cb) => {
     try {
@@ -75,9 +84,10 @@ function notifyFrameCache(filePath: string): void {
 }
 
 export function setFilePoster(filePath: string, posterUrl: string): void {
-  if (!filePath || !posterUrl) return;
-  filePosterCache.set(filePath, posterUrl);
-  notifyFrameCache(filePath);
+  const norm = normalizeFramePathKey(filePath);
+  if (!norm || !posterUrl) return;
+  filePosterCache.set(norm, posterUrl);
+  notifyFrameCache(norm);
 }
 
 /**
@@ -85,10 +95,11 @@ export function setFilePoster(filePath: string, posterUrl: string): void {
  */
 export function purgeFileFrameCaches(filePath?: string): void {
   if (filePath) {
-    filePosterCache.delete(filePath);
-    fileFramesIndex.delete(filePath);
+    const norm = normalizeFramePathKey(filePath);
+    filePosterCache.delete(norm);
+    fileFramesIndex.delete(norm);
     for (const key of Array.from(frameCache.keys())) {
-      if (key.startsWith(`${filePath}@`)) {
+      if (key.startsWith(`${norm}@`)) {
         frameCache.delete(key);
       }
     }
@@ -100,34 +111,35 @@ export function purgeFileFrameCaches(filePath?: string): void {
 }
 
 /**
- * Normalizes time into a 0.5s bucket for cache grouping
+ * Normalizes time into a 0.2s bucket for cache grouping
  */
 export function timeBucket(timeSeconds: number): string {
-  return (Math.round(timeSeconds * 2) / 2).toFixed(1);
+  return (Math.round(timeSeconds * 5) / 5).toFixed(1);
 }
 
 /**
  * Stores a frame in the cache and updates the index for fast nearest-neighbor lookups
  */
 export function setCachedFrame(filePath: string, timeSeconds: number, dataUrl: string): void {
-  if (!filePath || !dataUrl) return;
+  const norm = normalizeFramePathKey(filePath);
+  if (!norm || !dataUrl) return;
 
   const bucket = timeBucket(timeSeconds);
-  const key = `${filePath}@${bucket}`;
+  const key = `${norm}@${bucket}`;
   frameCache.set(key, dataUrl);
 
-  if (!filePosterCache.has(filePath)) {
-    filePosterCache.set(filePath, dataUrl);
+  if (!filePosterCache.has(norm)) {
+    filePosterCache.set(norm, dataUrl);
   }
 
-  let index = fileFramesIndex.get(filePath);
+  let index = fileFramesIndex.get(norm);
   if (!index) {
     index = [];
-    fileFramesIndex.set(filePath, index);
+    fileFramesIndex.set(norm, index);
   }
 
   // Avoid inserting duplicates at the exact same bucket time
-  const existingIdx = index.findIndex((e) => Math.abs(e.time - timeSeconds) < 0.25);
+  const existingIdx = index.findIndex((e) => Math.abs(e.time - timeSeconds) < 0.08);
   if (existingIdx >= 0) {
     index[existingIdx].dataUrl = dataUrl;
   } else {
@@ -135,7 +147,87 @@ export function setCachedFrame(filePath: string, timeSeconds: number, dataUrl: s
     index.sort((a, b) => a.time - b.time);
   }
 
-  notifyFrameCache(filePath);
+  notifyFrameCache(norm);
+}
+
+/**
+ * Stores a batch of extracted frames for a file and triggers a single cache notification.
+ */
+export function setCachedFramesBatch(
+  filePath: string,
+  entries: Array<{ timestampSec: number; imagePathOrUrl: string }>
+): void {
+  const norm = normalizeFramePathKey(filePath);
+  if (!norm || !entries || entries.length === 0) return;
+
+  let index = fileFramesIndex.get(norm);
+  if (!index) {
+    index = [];
+    fileFramesIndex.set(norm, index);
+  }
+
+  let added = false;
+  for (const item of entries) {
+    const resolved = resolveLocalAssetSrc(item.imagePathOrUrl);
+    if (!resolved) continue;
+    const bucket = timeBucket(item.timestampSec);
+    frameCache.set(`${norm}@${bucket}`, resolved);
+
+    if (!filePosterCache.has(norm)) {
+      filePosterCache.set(norm, resolved);
+    }
+
+    const existingIdx = index.findIndex((e) => Math.abs(e.time - item.timestampSec) < 0.08);
+    if (existingIdx >= 0) {
+      index[existingIdx].dataUrl = resolved;
+    } else {
+      index.push({ time: item.timestampSec, dataUrl: resolved });
+    }
+    added = true;
+  }
+
+  if (added) {
+    index.sort((a, b) => a.time - b.time);
+    notifyFrameCache(norm);
+  }
+}
+
+let filmstripEventsPromise: Promise<void> | null = null;
+
+/**
+ * Registers shared Tauri event listeners once so progressive 5s temp filmstrip frames
+ * update every clip and track across the entire workspace.
+ */
+export function ensureFilmstripEventListeners(): void {
+  if (typeof window === 'undefined' || !(window as any).__TAURI_INTERNALS__ || filmstripEventsPromise) {
+    return;
+  }
+  filmstripEventsPromise = import('@tauri-apps/api/event')
+    .then(async ({ listen }) => {
+      await listen<FilmstripBatchReadyPayload>('filmstrip-batch-ready', (event) => {
+        const payload = event.payload;
+        if (!payload?.filePath || !payload.frames?.length) return;
+        setCachedFramesBatch(
+          payload.filePath,
+          payload.frames.map((f) => ({
+            timestampSec: f.timestampSec,
+            imagePathOrUrl: f.imagePath,
+          }))
+        );
+      });
+      await listen<FilmstripFrameReadyPayload>('filmstrip-frame-ready', (event) => {
+        const payload = event.payload;
+        if (!payload?.filePath || !payload?.imagePath) return;
+        const resolved = resolveLocalAssetSrc(payload.imagePath);
+        if (resolved) {
+          setCachedFrame(payload.filePath, payload.timestampSec, resolved);
+        }
+      });
+    })
+    .then(() => undefined)
+    .catch(() => {
+      filmstripEventsPromise = null;
+    });
 }
 
 /**
@@ -147,16 +239,17 @@ export function getNearestCachedFrame(
   timeSeconds: number,
   maxToleranceSec: number = 0.8
 ): string | null {
-  if (!filePath) return null;
+  const norm = normalizeFramePathKey(filePath);
+  if (!norm) return null;
 
   // 1. Exact bucket match
-  const exactKey = `${filePath}@${timeBucket(timeSeconds)}`;
+  const exactKey = `${norm}@${timeBucket(timeSeconds)}`;
   if (frameCache.has(exactKey)) {
     return frameCache.get(exactKey)!;
   }
 
   // 2. Nearest frame from sorted index within tolerance
-  const index = fileFramesIndex.get(filePath);
+  const index = fileFramesIndex.get(norm);
   if (index && index.length > 0) {
     let closest: FrameIndexEntry | null = null;
     let minDiff = Infinity;
@@ -182,15 +275,18 @@ export function getNearestCachedFrame(
  * Explicitly gets the default poster thumbnail for a file if available, resolved for WebView2.
  */
 export function getFilePoster(filePath: string): string | null {
-  return resolveLocalAssetSrc(filePosterCache.get(filePath) || null);
+  const norm = normalizeFramePathKey(filePath);
+  if (!norm) return null;
+  return resolveLocalAssetSrc(filePosterCache.get(norm) || filePosterCache.get(filePath) || null);
 }
 
 /**
  * Checks whether any frame is already cached for the given file
  */
 export function hasCachedFrames(filePath: string): boolean {
-  const index = fileFramesIndex.get(filePath);
-  return Boolean((index && index.length > 0) || filePosterCache.has(filePath));
+  const norm = normalizeFramePathKey(filePath);
+  const index = fileFramesIndex.get(norm);
+  return Boolean((index && index.length > 0) || filePosterCache.has(norm));
 }
 
 /**

@@ -17,6 +17,10 @@ export interface ClipMetadata {
   sampleRate?: number;
   channels?: number;
   codec?: string;
+  audioCodec?: string;
+  audioSampleFormat?: string;
+  audioBitDepth?: number;
+  isFloatAudio?: boolean;
   creationTime?: string;
   fileSizeBytes?: number;
   thumbnailDataUrl?: string;
@@ -57,6 +61,28 @@ export interface WaveformChunkPayload {
   pointsPerSec: number;
   minMaxPairs: number[];
   isLastChunk: boolean;
+}
+
+export interface FilmstripFrameEntry {
+  timestampSec: number;
+  imagePath: string;
+}
+
+export interface FilmstripFrameReadyPayload {
+  filePath: string;
+  timestampSec: number;
+  imagePath: string;
+}
+
+export interface FilmstripClipRequest {
+  filePath: string;
+  durationSeconds?: number;
+}
+
+export interface FilmstripBatchReadyPayload {
+  filePath: string;
+  frames: FilmstripFrameEntry[];
+  isComplete: boolean;
 }
 
 export interface Clip {
@@ -179,6 +205,12 @@ export interface AudioProcessingSettings {
   trebleGain: number;
   volumeKeyframes: VolumeKeyframePoint[];
   noiseProfile?: NoiseDenoiseAndFillProfile;
+  highPassEnabled?: boolean;
+  highPassHz?: number;
+  dynamicsEnabled?: boolean;
+  compressorRatio?: number;
+  ceilingDb?: number;
+  denoiseUseFloat32?: boolean;
 }
 
 export interface DuckingConfig {
@@ -526,6 +558,12 @@ export interface MediaAsset {
   height?: number;
   framerate?: number;
   sampleRate?: number;
+  channels?: number;
+  codec?: string;
+  audioCodec?: string;
+  audioSampleFormat?: string;
+  audioBitDepth?: number;
+  isFloatAudio?: boolean;
   fileSizeBytes?: number;
   creationTime?: string;
   proxyPath?: string;

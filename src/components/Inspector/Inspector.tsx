@@ -40,6 +40,7 @@ import { Clip, MediaTrack } from '../../types/ipc';
 import { ColorGradingInspector } from './ColorGradingInspector';
 import { SpectralDenoiseInspector } from './SpectralDenoiseInspector';
 import { getInterpolatedVolumeDb } from '../../utils/audioMastering';
+import { getClipFloatAudioInfo, analyzeWaveformHeadroom } from '../../utils/audioFloatUtils';
 
 export const Inspector: React.FC = () => {
   const {
@@ -92,6 +93,8 @@ export const Inspector: React.FC = () => {
     removeVolumeKeyframe,
     updateTrackDucking,
     waveformData,
+    assets,
+    setIsAdvancedAudioModalOpen,
     isCollapsed,
     setIsCollapsed,
   } = useTimelineStore(
@@ -145,6 +148,8 @@ export const Inspector: React.FC = () => {
       removeVolumeKeyframe: state.removeVolumeKeyframe,
       updateTrackDucking: state.updateTrackDucking,
       waveformData: state.waveformData,
+      assets: state.assets,
+      setIsAdvancedAudioModalOpen: state.setIsAdvancedAudioModalOpen,
       isCollapsed: state.isInspectorCollapsed,
       setIsCollapsed: state.setIsInspectorCollapsed,
     }))
@@ -2507,6 +2512,56 @@ export const Inspector: React.FC = () => {
             {/* TAB: AUDIO (Audio Mastering Suite, EQ, Dynamic Ducking, Volume Envelopes) */}
             {inspectorTab === 'audio' && (
               <div className="space-y-3">
+                {/* Advanced Audio Studio Button (32-Bit Float Headroom, HPF & Limiter Modal) */}
+                {(() => {
+                  const matchingAsset = assets.find(
+                    (a) => a.id === selectedClip.mediaId || a.filePath === selectedClip.filePath
+                  );
+                  const rawPeaks = waveformData[selectedClip.filePath] || [];
+                  const floatMeta = getClipFloatAudioInfo(selectedClip, matchingAsset, rawPeaks);
+                  const headroom = analyzeWaveformHeadroom(
+                    rawPeaks,
+                    volumeDb,
+                    Boolean(selectedClip.audioProcessing?.dynamicsEnabled),
+                    selectedClip.audioProcessing?.ceilingDb ?? -1.0
+                  );
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => setIsAdvancedAudioModalOpen(true, selectedClip.id)}
+                      className="w-full p-2.5 rounded-lg bg-gradient-to-r from-[#131A26] to-[#0F131C] hover:from-[#182233] hover:to-[#131926] border border-[#38BDF8]/35 hover:border-[#38BDF8]/70 flex items-center justify-between gap-2 transition-all cursor-pointer group shadow-xs"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <div className="p-1.5 rounded bg-[#38BDF8]/15 text-[#38BDF8] border border-[#38BDF8]/30 shrink-0">
+                          <SlidersHorizontal size={13} />
+                        </div>
+                        <div className="text-left min-w-0">
+                          <div className="text-xs font-bold text-[#F0F3F8] flex items-center gap-1.5">
+                            <span>Advanced Audio</span>
+                            {floatMeta.isFloat && (
+                              <span className="px-1.5 py-0.2 rounded text-[8px] font-mono font-bold bg-[#38BDF8]/20 text-[#38BDF8] border border-[#38BDF8]/40">
+                                32-BIT FLOAT
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-[#8A92A6] truncate">
+                            {headroom.hasOverZeroRaw && !headroom.isSafeForAac
+                              ? 'Peaks >0 dBFS · Open to recover headroom'
+                              : selectedClip.audioProcessing?.highPassEnabled ||
+                                  selectedClip.audioProcessing?.dynamicsEnabled
+                                ? `${selectedClip.audioProcessing?.highPassEnabled ? `HPF ${Math.round(selectedClip.audioProcessing.highPassHz ?? 80)}Hz` : ''}${selectedClip.audioProcessing?.highPassEnabled && selectedClip.audioProcessing?.dynamicsEnabled ? ' · ' : ''}${selectedClip.audioProcessing?.dynamicsEnabled ? `Ceiling ${(selectedClip.audioProcessing.ceilingDb ?? -1).toFixed(1)}dB` : ''}`
+                                : 'Headroom recovery, High-Pass & Ceiling Limiter'}
+                          </div>
+                        </div>
+                      </div>
+                      <ChevronRight
+                        size={14}
+                        className="text-[#64748B] group-hover:text-[#38BDF8] shrink-0 transition-colors"
+                      />
+                    </button>
+                  );
+                })()}
+
                 {/* 1. Track & Clip Audio Gain / Fader & Stereo Pan - Open by default */}
                 <div className="rounded-lg bg-[#0D0E11] border border-[#222630] overflow-hidden">
                   <div

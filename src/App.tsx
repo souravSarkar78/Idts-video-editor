@@ -12,7 +12,9 @@ import { SilenceModal } from './components/SilenceModal/SilenceModal';
 import { AutoCaptionModal } from './components/AutoCaption/AutoCaptionModal';
 import { VoiceoverModal } from './components/Voiceover/VoiceoverModal';
 import { NoiseProfileModal } from './components/Audio/NoiseProfileModal';
+import { AdvancedAudioModal } from './components/Audio/AdvancedAudioModal';
 import { TimelineAudioPlayer } from './components/Audio/TimelineAudioPlayer';
+import { StudioTooltipOverlay } from './components/StudioTooltipOverlay';
 import { ErrorBoundary } from './components/ErrorBoundary/ErrorBoundary';
 import { Film, Music, Video, Sparkles, ChevronLeft, ChevronRight, AlertCircle, CheckCircle2, Info, X, RefreshCw } from 'lucide-react';
 import { useTimelineStore, updateAppTitle, isTauri } from './store/timelineStore';
@@ -289,6 +291,10 @@ export const App: React.FC = () => {
           return;
         }
 
+        if (useTimelineStore.getState().isAdvancedAudioModalOpen) {
+          return;
+        }
+
         togglePlayPause();
         return;
       }
@@ -324,9 +330,13 @@ export const App: React.FC = () => {
         }
       }
 
-      // Ignore global timeline shortcuts if modal dialogs (like Noise Profile or Sync Modal) are open
+      // Ignore global timeline shortcuts if modal dialogs (like Noise Profile, Advanced Audio, or Sync Modal) are open
       const timelineState = useTimelineStore.getState();
-      if (timelineState.isNoiseModalOpen || timelineState.isSyncModalOpen) {
+      if (
+        timelineState.isNoiseModalOpen ||
+        timelineState.isSyncModalOpen ||
+        timelineState.isAdvancedAudioModalOpen
+      ) {
         return;
       }
 
@@ -378,24 +388,32 @@ export const App: React.FC = () => {
             splitClipAtPlayhead();
             return;
           case 'delete_clip': {
-            const { selectedTransitionId, removeTransition } = useTimelineStore.getState();
+            const {
+              selectedTransitionId,
+              removeTransition,
+              selectedClipId: activeClipId,
+              selectedClipIds: activeClipIds,
+            } = useTimelineStore.getState();
             if (selectedTransitionId) {
               e.preventDefault();
               removeTransition(selectedTransitionId);
               return;
             }
-            if (selectedClipId || selectedClipIds.length > 0) {
+            if (activeClipId || activeClipIds.length > 0) {
               e.preventDefault();
               deleteSelectedClips();
             }
             return;
           }
-          case 'ripple_delete':
-            if (selectedClipId) {
+          case 'ripple_delete': {
+            const { selectedClipId: activeClipId, selectedClipIds: activeClipIds } =
+              useTimelineStore.getState();
+            if (activeClipId || activeClipIds.length > 0) {
               e.preventDefault();
-              rippleDeleteClip(selectedClipId);
+              rippleDeleteClip();
             }
             return;
+          }
           case 'toggle_snapping':
             e.preventDefault();
             toggleSnapping();
@@ -437,6 +455,17 @@ export const App: React.FC = () => {
         }
       }
 
+      // Backspace fallback for selected timeline clips when not overridden by another shortcut
+      if (e.key === 'Backspace' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        const { selectedClipId: activeClipId, selectedClipIds: activeClipIds } =
+          useTimelineStore.getState();
+        if (activeClipId || activeClipIds.length > 0) {
+          e.preventDefault();
+          deleteSelectedClips();
+          return;
+        }
+      }
+
       // Standard arrow navigation fallbacks
       if (e.code === 'ArrowLeft') {
         e.preventDefault();
@@ -454,6 +483,7 @@ export const App: React.FC = () => {
     stepFrames,
     splitClipAtPlayhead,
     deleteClip,
+    deleteSelectedClips,
     rippleDeleteClip,
     toggleSnapping,
     undo,
@@ -462,6 +492,7 @@ export const App: React.FC = () => {
     switchMulticamAngle,
     isPlaying,
     selectedClipId,
+    selectedClipIds,
     project.fps,
   ]);
 
@@ -653,8 +684,14 @@ export const App: React.FC = () => {
       {/* Spectral Noise Profile & Room Tone Capture Dialog */}
       <NoiseProfileModal />
 
+      {/* Advanced 32-Bit Float Audio Mastering Modal */}
+      <AdvancedAudioModal />
+
       {/* Multi-Track Synchronous Audio Player */}
       <TimelineAudioPlayer />
+
+      {/* Fast Dark-Studio Hover Tooltip Overlay */}
+      <StudioTooltipOverlay />
 
       {/* Floating Ghost Card during Media Drag */}
       {activeDragAsset && (() => {

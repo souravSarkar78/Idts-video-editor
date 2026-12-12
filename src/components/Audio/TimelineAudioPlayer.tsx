@@ -140,7 +140,7 @@ export const TimelineAudioPlayer: React.FC = () => {
         const totalDb = volumeDb + duckingDb;
         const linearGain = totalDb <= -58 ? 0 : Math.pow(10, totalDb / 20);
 
-        // Update 3-Band Parametric EQ, Stereo Pan, Gain & Spectral Denoise directly on Web Audio DSP
+        // Update 3-Band Parametric EQ, Stereo Pan, Gain, High-Pass, Dynamics & Spectral Denoise on Web Audio DSP
         updateTrackDspParameters(track.id, {
           volumeDb,
           pan,
@@ -153,6 +153,11 @@ export const TimelineAudioPlayer: React.FC = () => {
           reductionDb: activeClip.audioProcessing?.noiseProfile?.reductionIntensityDb,
           ambientRecoveryEnabled: Boolean(activeClip.audioProcessing?.noiseProfile?.ambientRecoveryEnabled),
           ambientIntensity: activeClip.audioProcessing?.noiseProfile?.ambientFillIntensity,
+          highPassEnabled: Boolean(activeClip.audioProcessing?.highPassEnabled),
+          highPassHz: activeClip.audioProcessing?.highPassHz,
+          dynamicsEnabled: Boolean(activeClip.audioProcessing?.dynamicsEnabled),
+          compressorRatio: activeClip.audioProcessing?.compressorRatio,
+          ceilingDb: activeClip.audioProcessing?.ceilingDb,
         });
 
         const cachedBuf = getCachedAudioBuffer(activeClip.filePath);

@@ -79,6 +79,14 @@ pub struct ClipMetadata {
     pub channels: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_sample_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_bit_depth: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_float_audio: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub creation_time: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -251,6 +259,18 @@ pub struct AudioProcessingSettings {
     pub volume_keyframes: Vec<VolumeKeyframePoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub noise_profile: Option<NoiseDenoiseAndFillProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_pass_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_pass_hz: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamics_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressor_ratio: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ceiling_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denoise_use_float32: Option<bool>,
 }
 
 /// Multi-track dynamic sidechain ducking configuration
@@ -1684,6 +1704,41 @@ pub struct ExportProgress {
     pub fps: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eta_seconds: Option<f32>,
+}
+
+/// Extracted video filmstrip tile entry
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FilmstripFrameEntry {
+    pub timestamp_sec: f64,
+    pub image_path: String,
+}
+
+/// Progressive event emitted as FFmpeg extracts filmstrip thumbnails
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FilmstripFrameReadyPayload {
+    pub file_path: String,
+    pub timestamp_sec: f64,
+    pub image_path: String,
+}
+
+/// Request entry for background 5-second temp filmstrip generation
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FilmstripClipRequest {
+    pub file_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<f64>,
+}
+
+/// Batched temp filmstrip frames ready payload emitted on cache hit or chunk completion
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FilmstripBatchReadyPayload {
+    pub file_path: String,
+    pub frames: Vec<FilmstripFrameEntry>,
+    pub is_complete: bool,
 }
 
 /// Milestone 12: Production Recovery, Process Lifecycle & System Health

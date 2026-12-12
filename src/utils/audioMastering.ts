@@ -1,4 +1,5 @@
 import { Clip } from '../types/ipc';
+import { inspectWavHeaderIsFloat, registerRuntimeFloatDetection } from './audioFloatUtils';
 
 export interface AudioMasteringOptions {
   volumeDb?: number;
@@ -12,6 +13,11 @@ export interface AudioMasteringOptions {
   reductionDb?: number;
   ambientRecoveryEnabled?: boolean;
   ambientIntensity?: number;
+  highPassEnabled?: boolean;
+  highPassHz?: number;
+  dynamicsEnabled?: boolean;
+  compressorRatio?: number;
+  ceilingDb?: number;
 }
 
 export interface TrackDspStrip {
@@ -21,6 +27,8 @@ export interface TrackDspStrip {
   trebleFilter: BiquadFilterNode;
   pannerNode: StereoPannerNode;
   gainNode: GainNode;
+  compressorNode: DynamicsCompressorNode;
+  limiterNode: DynamicsCompressorNode;
   activeSource: AudioBufferSourceNode | null;
   startedAtCtxTime: number;
   startedAtOffset: number;
@@ -169,8 +177,32 @@ export async function loadAudioBuffer(filePath: string): Promise<AudioBuffer | n
 
       if (!arrayBuffer) return null;
 
+      // Inspect WAV header for IEEE 32-bit / 64-bit floating point format prior to AudioBuffer decode
+      const headerInfo = inspectWavHeaderIsFloat(arrayBuffer);
+      if (headerInfo) {
+        registerRuntimeFloatDetection(filePath, headerInfo);
+      }
+
       // Decode PCM data into AudioBuffer
       const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+
+      // Secondary runtime check: any sample > 1.001 confirms unclamped float headroom
+      if (!headerInfo?.isFloat) {
+        for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
+          const data = decoded.getChannelData(ch);
+          for (let i = 0; i < data.length; i += 64) {
+            if (Math.abs(data[i]) > 1.001) {
+              registerRuntimeFloatDetection(filePath, {
+                isFloat: true,
+                bitDepth: 32,
+                codec: 'pcm_f32le',
+              });
+              break;
+            }
+          }
+        }
+      }
+
       audioBufferCache.set(filePath, decoded);
       return decoded;
     } catch (err) {
@@ -228,13 +260,30 @@ export function getOrCreateTrackDsp(trackId: string): TrackDspStrip {
   const gainNode = ctx.createGain();
   gainNode.gain.value = 1.0;
 
-  // Connect chain: rumble -> bass -> mid -> treble -> panner -> gain -> destination
+  // 6. Dynamics Compressor + Export Ceiling Safety Limiter (transparent bypass by default)
+  const compressorNode = ctx.createDynamicsCompressor();
+  compressorNode.threshold.value = 0;
+  compressorNode.ratio.value = 1;
+  compressorNode.knee.value = 6;
+  compressorNode.attack.value = 0.005;
+  compressorNode.release.value = 0.08;
+
+  const limiterNode = ctx.createDynamicsCompressor();
+  limiterNode.threshold.value = 0;
+  limiterNode.ratio.value = 1;
+  limiterNode.knee.value = 0;
+  limiterNode.attack.value = 0.001;
+  limiterNode.release.value = 0.04;
+
+  // Connect chain: rumble -> bass -> mid -> treble -> panner -> gain -> compressor -> limiter -> destination
   rumbleFilter
     .connect(bassFilter)
     .connect(midFilter)
     .connect(trebleFilter)
     .connect(pannerNode)
     .connect(gainNode)
+    .connect(compressorNode)
+    .connect(limiterNode)
     .connect(ctx.destination);
 
   const strip: TrackDspStrip = {
@@ -244,6 +293,8 @@ export function getOrCreateTrackDsp(trackId: string): TrackDspStrip {
     trebleFilter,
     pannerNode,
     gainNode,
+    compressorNode,
+    limiterNode,
     activeSource: null,
     startedAtCtxTime: 0,
     startedAtOffset: 0,
@@ -275,7 +326,17 @@ export function updateTrackDspParameters(
   const treble = options.trebleGain ?? 0;
   const pan = Math.max(-1.0, Math.min(1.0, options.pan ?? 0));
   const noiseReduction = Boolean(options.noiseReductionEnabled);
-  const cutoffHz = noiseReduction ? 85 : 20;
+  const cutoffHz = options.highPassEnabled
+    ? Math.max(60, Math.min(200, options.highPassHz ?? 80))
+    : noiseReduction
+    ? 85
+    : 20;
+
+  const dynEnabled = Boolean(options.dynamicsEnabled);
+  const compRatio = dynEnabled ? Math.max(1.0, Math.min(12.0, options.compressorRatio ?? 3.0)) : 1.0;
+  const compThreshold = dynEnabled ? -16 : 0;
+  const limiterRatio = dynEnabled ? 20 : 1;
+  const limiterThreshold = dynEnabled ? Math.max(-12, Math.min(-0.1, options.ceilingDb ?? -1.0)) : 0;
 
   try {
     strip.rumbleFilter.frequency.setTargetAtTime(cutoffHz, now, 0.02);
@@ -284,6 +345,10 @@ export function updateTrackDspParameters(
     strip.trebleFilter.gain.setTargetAtTime(treble, now, 0.01);
     strip.pannerNode.pan.setTargetAtTime(pan, now, 0.01);
     strip.gainNode.gain.setTargetAtTime(linearGain, now, 0.01);
+    strip.compressorNode.threshold.setTargetAtTime(compThreshold, now, 0.015);
+    strip.compressorNode.ratio.setTargetAtTime(compRatio, now, 0.015);
+    strip.limiterNode.threshold.setTargetAtTime(limiterThreshold, now, 0.01);
+    strip.limiterNode.ratio.setTargetAtTime(limiterRatio, now, 0.01);
   } catch {
     strip.rumbleFilter.frequency.value = cutoffHz;
     strip.bassFilter.gain.value = bass;
@@ -291,6 +356,10 @@ export function updateTrackDspParameters(
     strip.trebleFilter.gain.value = treble;
     strip.pannerNode.pan.value = pan;
     strip.gainNode.gain.value = linearGain;
+    strip.compressorNode.threshold.value = compThreshold;
+    strip.compressorNode.ratio.value = compRatio;
+    strip.limiterNode.threshold.value = limiterThreshold;
+    strip.limiterNode.ratio.value = limiterRatio;
   }
 }
 

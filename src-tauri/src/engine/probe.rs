@@ -7,7 +7,9 @@ use std::process::Command;
 use serde::Deserialize;
 
 use crate::models::ipc::ClipMetadata;
-use crate::engine::metadata::{find_ffprobe_executable, parse_fractional_fps};
+use crate::engine::metadata::{
+    find_ffprobe_executable, parse_fractional_fps, populate_audio_stream_metadata,
+};
 
 #[derive(Debug, Deserialize)]
 struct FFprobeStreamTags {
@@ -25,6 +27,9 @@ struct FFprobeStreamEntry {
     r_frame_rate: Option<String>,
     sample_rate: Option<String>,
     channels: Option<u16>,
+    sample_fmt: Option<String>,
+    bits_per_raw_sample: Option<String>,
+    bits_per_sample: Option<u16>,
     duration: Option<String>,
 }
 
@@ -57,7 +62,7 @@ pub fn probe_clip_lightweight(file_path: &str) -> Result<ClipMetadata, String> {
         "-v",
         "error",
         "-show_entries",
-        "stream=codec_type,codec_name,codec_tag_string,width,height,duration,r_frame_rate,sample_rate,channels:stream_tags=handler_name:format=duration,size:format_tags=creation_time,DATE,creation_time_utc",
+        "stream=codec_type,codec_name,codec_tag_string,width,height,duration,r_frame_rate,sample_rate,channels,sample_fmt,bits_per_raw_sample,bits_per_sample:stream_tags=handler_name:format=duration,size:format_tags=creation_time,DATE,creation_time_utc",
         "-of",
         "json",
         file_path,
@@ -138,14 +143,16 @@ pub fn probe_clip_lightweight(file_path: &str) -> Result<ClipMetadata, String> {
                     }
                 }
             } else if codec_type.eq_ignore_ascii_case("audio") && metadata.sample_rate.is_none() {
-                if let Some(sr_str) = &s.sample_rate {
-                    metadata.sample_rate = sr_str.trim().parse::<u32>().ok();
-                }
-                metadata.channels = s.channels;
-
-                if metadata.codec.is_none() {
-                    metadata.codec = s.codec_name.clone();
-                }
+                populate_audio_stream_metadata(
+                    &mut metadata,
+                    s.codec_name.as_deref(),
+                    s.codec_tag_string.as_deref(),
+                    s.sample_fmt.as_deref(),
+                    s.bits_per_raw_sample.as_deref(),
+                    s.bits_per_sample,
+                    s.sample_rate.as_deref(),
+                    s.channels,
+                );
 
                 if metadata.duration_seconds == 0.0 {
                     if let Some(dur_str) = &s.duration {

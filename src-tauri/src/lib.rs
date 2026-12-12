@@ -233,6 +233,33 @@ fn capture_preview_frame(source_path: String, timestamp_sec: f64) -> Result<Stri
     crate::engine::thumbnail::capture_preview_frame(source_path, timestamp_sec)
 }
 
+/// Extracts a batch of timeline filmstrip frames asynchronously via bundled FFmpeg
+#[tauri::command]
+async fn extract_filmstrip_frames(
+    app: tauri::AppHandle,
+    file_path: String,
+    timestamps_sec: Vec<f64>,
+) -> Result<Vec<models::ipc::FilmstripFrameEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::engine::thumbnail::extract_filmstrip_frames(&app, file_path, timestamps_sec)
+    })
+    .await
+    .map_err(|e| format!("Filmstrip extraction worker panic: {}", e))?
+}
+
+/// Cache-first multiprocessing 5-second temp filmstrip generator for project open/restore/import
+#[tauri::command]
+async fn ensure_project_filmstrips(
+    app: tauri::AppHandle,
+    clips: Vec<models::ipc::FilmstripClipRequest>,
+) -> Result<Vec<models::ipc::FilmstripBatchReadyPayload>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::engine::thumbnail::ensure_project_filmstrips(&app, clips)
+    })
+    .await
+    .map_err(|e| format!("Project filmstrip pipeline panic: {}", e))?
+}
+
 /// Retrieves the complete built-in filter and 3D LUT category hierarchy
 #[tauri::command]
 fn get_filter_catalog() -> Result<Vec<crate::models::filters::FilterCategory>, String> {
@@ -669,6 +696,7 @@ async fn preview_spectral_denoise(
     sensitivity: Option<f32>,
     smoothing_bands: Option<u32>,
     audition_noise: bool,
+    use_float32: Option<bool>,
 ) -> Result<String, String> {
     let mode = if audition_noise { Some("n".to_string()) } else { Some("o".to_string()) };
     tauri::async_runtime::spawn_blocking(move || {
@@ -681,6 +709,7 @@ async fn preview_spectral_denoise(
             sensitivity,
             smoothing_bands,
             mode,
+            use_float32,
         )
     })
     .await
@@ -696,6 +725,7 @@ async fn apply_spectral_denoise(
     sensitivity: Option<f32>,
     smoothing_bands: Option<u32>,
     audition_noise: bool,
+    use_float32: Option<bool>,
 ) -> Result<String, String> {
     let mode = if audition_noise { Some("n".to_string()) } else { Some("o".to_string()) };
     tauri::async_runtime::spawn_blocking(move || {
@@ -706,6 +736,7 @@ async fn apply_spectral_denoise(
             sensitivity,
             smoothing_bands,
             mode,
+            use_float32,
         )
     })
     .await
@@ -989,6 +1020,8 @@ pub fn run() {
             stop_audio_recording,
             read_audio_file,
             capture_preview_frame,
+            extract_filmstrip_frames,
+            ensure_project_filmstrips,
             get_filter_catalog,
             get_filter_presets,
             minimize_window,
