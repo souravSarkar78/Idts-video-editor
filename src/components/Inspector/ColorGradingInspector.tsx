@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Palette,
   RotateCcw,
@@ -173,13 +173,28 @@ const AdjustmentSliderRow: React.FC<{
   onChange: (val: number) => void;
   onReset?: () => void;
 }> = ({ label, value, min = -100, max = 100, step = 1, trackGradient, leftHint, rightHint, onChange, onReset }) => {
+  const [draftValue, setDraftValue] = useState<string>(String(value));
+
+  useEffect(() => {
+    setDraftValue(String(value));
+  }, [value]);
+
+  const commitDraft = (raw: string) => {
+    const parsed = parseInt(raw, 10);
+    const clamped = isNaN(parsed) ? 0 : Math.max(min, Math.min(max, parsed));
+    setDraftValue(String(clamped));
+    if (clamped !== value) {
+      onChange(clamped);
+    }
+  };
+
   return (
     <div className="py-0.5">
       <div className="flex items-center gap-2">
         <span className="text-[11px] text-[#CBD5E1] font-medium w-16 shrink-0 truncate">{label}</span>
 
         {/* Slider Track */}
-        <div className="flex-1 relative flex items-center">
+        <div className="flex-1 min-w-0 relative flex items-center">
           <input
             type="range"
             min={min}
@@ -196,19 +211,31 @@ const AdjustmentSliderRow: React.FC<{
 
         {/* Number Box with Steppers and Keyframe Diamond */}
         <div className="flex items-center gap-1 shrink-0">
-          <div className="w-12 h-5 bg-[#14161F] border border-[#262A34] rounded flex items-center justify-between px-1">
+          <div className="w-[60px] h-5 bg-[#14161F] border border-[#262A34] focus-within:border-[#38BDF8]/60 rounded flex items-center gap-0.5 px-1.5">
             <input
               type="number"
               min={min}
               max={max}
-              value={value}
+              value={draftValue}
               onChange={(e) => {
-                const parsed = parseInt(e.target.value, 10);
-                onChange(isNaN(parsed) ? 0 : Math.max(min, Math.min(max, parsed)));
+                const raw = e.target.value;
+                setDraftValue(raw);
+                if (raw === '' || raw === '-') return;
+                const parsed = parseInt(raw, 10);
+                if (!isNaN(parsed)) {
+                  onChange(Math.max(min, Math.min(max, parsed)));
+                }
               }}
-              className="w-6 text-[10px] font-mono text-center text-[#F3F4F6] bg-transparent outline-none p-0"
+              onBlur={() => commitDraft(draftValue)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  commitDraft(draftValue);
+                  (e.target as HTMLInputElement).blur();
+                }
+              }}
+              className="flex-1 min-w-0 w-full text-[10px] font-mono tabular-nums text-right text-[#F3F4F6] bg-transparent outline-none p-0 pr-0.5 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
             />
-            <div className="flex flex-col text-[#6B7280] leading-none select-none">
+            <div className="flex flex-col shrink-0 text-[#6B7280] leading-none select-none">
               <button
                 type="button"
                 onClick={() => onChange(Math.min(max, value + 1))}
@@ -239,7 +266,7 @@ const AdjustmentSliderRow: React.FC<{
 
       {/* Optional reference hint underneath slider (e.g. for Hue) */}
       {(leftHint || rightHint) && (
-        <div className="flex items-center justify-between pl-18 pr-14 text-[9px] font-mono pt-0.5 leading-none select-none">
+        <div className="flex items-center justify-between pl-18 pr-16 text-[9px] font-mono pt-0.5 leading-none select-none">
           {leftHint ? (
             <span className="flex items-center gap-1 opacity-80" style={{ color: leftHint.color }}>
               <span className="w-1.5 h-1.5 rounded-full inline-block shrink-0" style={{ backgroundColor: leftHint.color }} />
@@ -647,10 +674,16 @@ export const ColorGradingInspector: React.FC<ColorGradingInspectorProps> = ({
                   onSubmit={(e) => {
                     e.preventDefault();
                     if (newPresetName.trim()) {
-                      const newId = saveColorGradingPreset(newPresetName.trim(), activeProfile);
+                      const trimmed = newPresetName.trim();
+                      const newId = saveColorGradingPreset(trimmed, activeProfile);
                       setSelectedPresetId(newId);
                       setNewPresetName('');
                       setIsSavingPreset(false);
+                      useTimelineStore.getState().showToast({
+                        type: 'success',
+                        title: 'Look Preset Saved',
+                        message: `Saved "${trimmed}" to your Grading Presets library.`,
+                      });
                     }
                   }}
                   className="flex items-center gap-1.5 animate-in fade-in"

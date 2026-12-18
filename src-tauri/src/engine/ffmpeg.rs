@@ -13,14 +13,16 @@ use tauri_plugin_shell::process::Command;
 use tauri_plugin_shell::ShellExt;
 
 use crate::engine::filtergraph::{
-    build_color_filter_chain, build_color_grading_profile_filters, build_lens_effects_filter_chain,
-    build_motion_transform_filters, build_speed_audio_filters, build_speed_video_filters,
-    build_stabilization_filter_chain, escape_ffmpeg_filter_path, FilterGraph, VideoEncoder,
+    build_canvas_scaling_filters, build_color_filter_chain, build_color_grading_cuda_filters,
+    build_color_grading_profile_cpu_filters, build_color_grading_profile_filters,
+    build_lens_effects_filter_chain, build_motion_transform_filters, build_speed_audio_filters,
+    build_speed_video_filters, build_stabilization_filter_chain, escape_ffmpeg_filter_path,
+    FilterGraph, VideoEncoder,
 };
 use crate::models::ipc::{
-    AudioProcessingSettings, ColorCorrection, ColorGradingProfile, ExportConfig as IpcExportConfig,
-    ExportProgress, KeyframeTrack, LensEffects, MediaType, SpeedProfile, StabilizationSettings,
-    TrackType, Transition,
+    normalize_even_dimension, AudioProcessingSettings, ColorCorrection, ColorGradingProfile,
+    ExportConfig as IpcExportConfig, ExportProgress, KeyframeTrack, LensEffects, MediaType,
+    ScalingMode, SpeedProfile, StabilizationSettings, TrackType, Transition,
 };
 
 /// Canonical Tauri sidecar executable names registered in `tauri.conf.json`.
@@ -496,6 +498,8 @@ struct ExportClipItem {
     position_y: Option<f32>,
     rotation: Option<f32>,
     opacity: Option<f32>,
+    video_fade_in_seconds: Option<f64>,
+    video_fade_out_seconds: Option<f64>,
     keyframe_tracks: Option<Vec<KeyframeTrack>>,
     speed_profile: Option<SpeedProfile>,
     lens_effects: Option<LensEffects>,
@@ -503,7 +507,230 @@ struct ExportClipItem {
     color_grading: Option<ColorGradingProfile>,
     track_grading: Option<ColorGradingProfile>,
     audio_processing: Option<AudioProcessingSettings>,
+    source_width: Option<u32>,
+    source_height: Option<u32>,
+    has_effective_dims: bool,
     is_adjustment_layer: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GpuPipelineMode {
+    CudaAccelerated,
+    NvdecHybrid,
+    Standard,
+}
+
+fn has_active_motion_or_keyframes(clip: &ExportClipItem) -> bool {
+    clip.scale.map_or(false, |v| (v - 1.0).abs() > 0.01)
+        || clip.rotation.map_or(false, |v| v.abs() > 0.05)
+        || clip.opacity.map_or(false, |v| v < 0.999)
+        || clip.position_x.map_or(false, |v| v.abs() > 0.5)
+        || clip.position_y.map_or(false, |v| v.abs() > 0.5)
+        || clip
+            .keyframe_tracks
+            .as_ref()
+            .map_or(false, |ts| ts.iter().any(|t| t.keyframes.len() > 1))
+}
+
+fn resolved_video_fades(clip: &ExportClipItem) -> (f64, f64) {
+    let dur = clip.duration_sec.max(0.0);
+    let mut f_in = clip.video_fade_in_seconds.unwrap_or(0.0).max(0.0);
+    let mut f_out = clip.video_fade_out_seconds.unwrap_or(0.0).max(0.0);
+    if dur > 0.02 && f_in + f_out > dur {
+        let ratio = dur / (f_in + f_out);
+        f_in *= ratio;
+        f_out *= ratio;
+    }
+    (f_in, f_out)
+}
+
+fn clip_has_cpu_filters(clip: &ExportClipItem, transitions: &[Transition], cuda_available: bool) -> bool {
+    let (v_in, v_out) = resolved_video_fades(clip);
+    if v_in > 0.01 || v_out > 0.01 {
+        return true;
+    }
+    if !build_speed_video_filters(clip.speed_profile.as_ref()).is_empty()
+        || !build_lens_effects_filter_chain(clip.lens_effects.as_ref()).is_empty()
+        || !build_stabilization_filter_chain(clip.stabilization.as_ref()).is_empty()
+    {
+        return true;
+    }
+    if clip.color_grading.as_ref().map_or(false, |p| {
+        !build_color_grading_profile_cpu_filters(p, cuda_available).is_empty()
+    }) {
+        return true;
+    }
+    if clip.track_grading.as_ref().map_or(false, |p| {
+        !build_color_grading_profile_cpu_filters(p, cuda_available).is_empty()
+    }) {
+        return true;
+    }
+    let color_corr = ColorCorrection {
+        brightness: clip.brightness.unwrap_or(0.0),
+        contrast: clip.contrast.unwrap_or(1.0),
+        saturation: clip.saturation.unwrap_or(1.0),
+        temperature: clip.temperature.unwrap_or(0.0),
+        lut_path: clip.lut_path.clone(),
+    };
+    if !build_color_filter_chain(&color_corr).is_empty() {
+        return true;
+    }
+    if transitions
+        .iter()
+        .any(|t| t.from_clip_id == clip.id || t.to_clip_id == clip.id)
+    {
+        return true;
+    }
+    has_active_motion_or_keyframes(clip)
+}
+
+fn clip_matches_output_aspect(clip: &ExportClipItem, width: u32, height: u32, clip_rot: i32) -> bool {
+    match (clip.source_width, clip.source_height) {
+        (Some(raw_w), Some(raw_h)) if raw_w > 0 && raw_h > 0 && width > 0 && height > 0 => {
+            let (sw, sh) = if !clip.has_effective_dims && (clip_rot == 90 || clip_rot == 270) {
+                (raw_h, raw_w)
+            } else {
+                (raw_w, raw_h)
+            };
+            let src_ar = sw as f64 / sh as f64;
+            let dst_ar = width as f64 / height as f64;
+            ((src_ar - dst_ar).abs() / dst_ar) <= 0.005
+        }
+        _ => false,
+    }
+}
+
+fn clip_effective_dims(clip: &ExportClipItem, clip_rot: i32) -> (Option<u32>, Option<u32>) {
+    match (clip.source_width, clip.source_height) {
+        (Some(w), Some(h)) if !clip.has_effective_dims && (clip_rot == 90 || clip_rot == 270) => {
+            (Some(h), Some(w))
+        }
+        other => other,
+    }
+}
+
+fn push_rotation_filter(v_filters: &mut Vec<String>, clip_rot: i32) {
+    if clip_rot == 90 {
+        v_filters.push("transpose=2".to_string());
+    } else if clip_rot == 270 {
+        v_filters.push("transpose=1".to_string());
+    } else if clip_rot == 180 {
+        v_filters.push("hflip,vflip".to_string());
+    }
+}
+
+fn push_cuda_prescale_and_download(
+    v_filters: &mut Vec<String>,
+    width: u32,
+    height: u32,
+    scaling_mode: ScalingMode,
+    matches_aspect: bool,
+    exact_same_dims: bool,
+    fps_opt: Option<f64>,
+    clip_rot: i32,
+    cuda_grading_filters: &[String],
+) {
+    if let Some(fps_val) = fps_opt {
+        // Drop excess high-FPS frames directly on CUDA references before GPU scaling & PCIe download
+        v_filters.push(format!("fps=fps={:.2}", fps_val));
+    }
+
+    let is_swapped_rot = clip_rot == 90 || clip_rot == 270;
+    let (pre_w, pre_h) = if is_swapped_rot {
+        (height, width)
+    } else {
+        (width, height)
+    };
+
+    if !exact_same_dims {
+        match scaling_mode {
+            ScalingMode::Stretch if !matches_aspect => {
+                v_filters.push(format!(
+                    "scale_cuda=w={}:h={}:interp_algo=bilinear:format=nv12",
+                    pre_w, pre_h
+                ));
+            }
+            ScalingMode::FillCrop if !matches_aspect => {
+                v_filters.push(format!(
+                    "scale_cuda=w={}:h={}:interp_algo=bilinear:force_original_aspect_ratio=increase:force_divisible_by=2:format=nv12",
+                    pre_w, pre_h
+                ));
+            }
+            _ => {
+                v_filters.push(format!(
+                    "scale_cuda=w={}:h={}:interp_algo=bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:format=nv12",
+                    pre_w, pre_h
+                ));
+            }
+        }
+    } else {
+        // Ensure any 10-bit P010 CUDA frames convert cleanly to NV12 on GPU before CPU filters
+        v_filters.push(format!(
+            "scale_cuda=w={}:h={}:passthrough=1:format=nv12",
+            pre_w, pre_h
+        ));
+    }
+
+    // Run GPU-offloadable grading (e.g. bilateral_cuda negative Clarity) directly in VRAM
+    v_filters.extend(cuda_grading_filters.iter().cloned());
+
+    v_filters.push("hwdownload".to_string());
+    v_filters.push("format=nv12".to_string());
+    push_rotation_filter(v_filters, clip_rot);
+
+    if !matches_aspect {
+        match scaling_mode {
+            ScalingMode::FitLetterbox => {
+                v_filters.push(format!("pad={}:{}:(ow-iw)/2:(oh-ih)/2:black", width, height));
+            }
+            ScalingMode::FillCrop => {
+                v_filters.push(format!("crop={}:{}:(iw-ow)/2:(ih-oh)/2", width, height));
+            }
+            ScalingMode::Stretch => {}
+        }
+    }
+}
+
+fn collect_clip_cuda_grading_filters(clip: &ExportClipItem) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(ref prof) = clip.color_grading {
+        out.extend(build_color_grading_cuda_filters(prof));
+    }
+    if let Some(ref t_prof) = clip.track_grading {
+        out.extend(build_color_grading_cuda_filters(t_prof));
+    }
+    out
+}
+
+fn sorted_non_overlapping_video_indices(video_clips: &[&ExportClipItem]) -> Option<Vec<usize>> {
+    if video_clips.is_empty() {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..video_clips.len()).collect();
+    order.sort_by(|&a, &b| {
+        video_clips[a]
+            .start_sec
+            .partial_cmp(&video_clips[b].start_sec)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for w in order.windows(2) {
+        let prev = video_clips[w[0]];
+        let next = video_clips[w[1]];
+        if prev.start_sec + prev.duration_sec > next.start_sec + 0.05 {
+            return None;
+        }
+    }
+    Some(order)
+}
+
+/// Maps frontend audio fade curve identifier to FFmpeg `afade` curve algorithm.
+fn map_audio_fade_curve(curve: Option<&str>) -> &'static str {
+    match curve.unwrap_or("linear") {
+        "s_curve" | "ease_in_out" | "hsin" => "hsin",
+        "logarithmic" | "log" | "qsin" => "qsin",
+        "exponential" | "exp" => "exp",
+        _ => "tri",
+    }
 }
 
 /// Executes timeline project export via FFmpeg sidecar, streaming real-time progress events.
@@ -616,6 +843,8 @@ pub fn execute_export<R: Runtime>(
                 position_y: clip.position_y,
                 rotation: clip.rotation,
                 opacity: clip.opacity,
+                video_fade_in_seconds: clip.video_fade_in_seconds,
+                video_fade_out_seconds: clip.video_fade_out_seconds,
                 keyframe_tracks: clip.keyframe_tracks.clone(),
                 speed_profile: clip.speed_profile.clone(),
                 lens_effects: clip.lens_effects.clone(),
@@ -637,6 +866,9 @@ pub fn execute_export<R: Runtime>(
                 color_grading: clip.color_grading.clone(),
                 track_grading: track.track_grading.clone(),
                 audio_processing: clip.audio_processing.clone(),
+                source_width: clip.metadata.as_ref().and_then(|m| m.effective_width.or(m.width)),
+                source_height: clip.metadata.as_ref().and_then(|m| m.effective_height.or(m.height)),
+                has_effective_dims: clip.metadata.as_ref().map_or(false, |m| m.effective_width.is_some()),
                 is_adjustment_layer: is_adj,
             });
         }
@@ -663,8 +895,18 @@ pub fn execute_export<R: Runtime>(
         }
     }
 
-    let width = if ipc_config.width > 0 { ipc_config.width } else { 1920 };
-    let height = if ipc_config.height > 0 { ipc_config.height } else { 1080 };
+    let width = normalize_even_dimension(
+        if ipc_config.width > 0 { ipc_config.width } else { 1920 },
+        16,
+    );
+    let height = normalize_even_dimension(
+        if ipc_config.height > 0 { ipc_config.height } else { 1080 },
+        16,
+    );
+    let scaling_mode = ipc_config
+        .scaling_mode
+        .or_else(|| ipc_config.project.as_ref().map(|p| p.scaling_mode))
+        .unwrap_or_default();
     let fps = if ipc_config.fps > 0.0 { ipc_config.fps } else { 30.0 };
 
     let total_duration_secs = active_clips
@@ -684,20 +926,31 @@ pub fn execute_export<R: Runtime>(
         },
     );
 
-    // Try primary encoder, with fallback to libx264 if hardware encoder fails
-    let encoders_to_try = if ipc_config.codec.to_lowercase().contains("nvenc") {
-        vec!["h264_nvenc", "libx264"]
+    // Try GPU CUDA-accelerated export first (when NVENC), falling back to NVDEC hybrid -> standard NVENC -> libx264 only on driver error
+    let encoders_to_try: Vec<(&str, GpuPipelineMode)> = if ipc_config.codec.to_lowercase().contains("nvenc") {
+        vec![
+            ("h264_nvenc", GpuPipelineMode::CudaAccelerated),
+            ("h264_nvenc", GpuPipelineMode::NvdecHybrid),
+            ("h264_nvenc", GpuPipelineMode::Standard),
+            ("libx264", GpuPipelineMode::Standard),
+        ]
     } else if ipc_config.codec.to_lowercase().contains("qsv") {
-        vec!["h264_qsv", "libx264"]
+        vec![
+            ("h264_qsv", GpuPipelineMode::Standard),
+            ("libx264", GpuPipelineMode::Standard),
+        ]
     } else if ipc_config.codec.to_lowercase().contains("amf") {
-        vec!["h264_amf", "libx264"]
+        vec![
+            ("h264_amf", GpuPipelineMode::Standard),
+            ("libx264", GpuPipelineMode::Standard),
+        ]
     } else {
-        vec!["libx264"]
+        vec![("libx264", GpuPipelineMode::Standard)]
     };
 
     let mut last_error = String::new();
 
-    for codec in encoders_to_try {
+    for (codec, gpu_mode) in encoders_to_try {
         match run_ffmpeg_export_process(
             app,
             &ffmpeg_bin,
@@ -706,9 +959,11 @@ pub fn execute_export<R: Runtime>(
             &transitions,
             width,
             height,
+            scaling_mode,
             fps,
             total_duration_secs,
             codec,
+            gpu_mode,
         ) {
             Ok(()) => {
                 let _ = app.emit(
@@ -742,17 +997,157 @@ fn run_ffmpeg_export_process<R: Runtime>(
     transitions: &[Transition],
     width: u32,
     height: u32,
+    scaling_mode: ScalingMode,
     fps: f64,
     total_duration_secs: f64,
     codec: &str,
+    gpu_mode: GpuPipelineMode,
 ) -> Result<(), (bool, String)> {
     let mut args: Vec<String> = Vec::new();
     args.push("-y".to_string());
+    args.push("-nostdin".to_string());
 
-    // Inputs with trim
+    let use_cuda_pipeline = gpu_mode == GpuPipelineMode::CudaAccelerated && codec == "h264_nvenc";
+    let use_nvdec_decode =
+        (gpu_mode == GpuPipelineMode::CudaAccelerated || gpu_mode == GpuPipelineMode::NvdecHybrid)
+            && codec == "h264_nvenc";
+    let video_clips: Vec<&ExportClipItem> = active_clips
+        .iter()
+        .filter(|c| c.is_video && !c.is_adjustment_layer)
+        .collect();
+    let adjustment_clips: Vec<&ExportClipItem> = active_clips
+        .iter()
+        .filter(|c| c.is_adjustment_layer)
+        .collect();
+    let audio_clips: Vec<&ExportClipItem> = active_clips
+        .iter()
+        .filter(|c| c.has_audio && !c.is_adjustment_layer)
+        .collect();
+
+    let master_grading = ipc_config
+        .project
+        .as_ref()
+        .and_then(|p| p.master_grading.as_ref());
+    let has_master_filters = master_grading
+        .map(|p| !build_color_grading_profile_filters(p).is_empty())
+        .unwrap_or(false);
+    let has_global_lut = ipc_config
+        .applied_lut_path
+        .as_ref()
+        .map_or(false, |s| !s.trim().is_empty());
+    let has_adj_filters = adjustment_clips.iter().any(|adj| {
+        adj.color_grading
+            .as_ref()
+            .map_or(false, |p| !build_color_grading_profile_filters(p).is_empty())
+    });
+
+    // Probe displaymatrix/rotate tags once per unique video path so rotated camera/phone clips
+    // (e.g. 180° inverted action cam) undergo autorotation instead of being decoded upside-down.
+    let mut path_rot_cache: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
+    let mut clip_rotations: std::collections::HashMap<usize, i32> = std::collections::HashMap::new();
+    for clip in &video_clips {
+        let rot = *path_rot_cache
+            .entry(clip.path.clone())
+            .or_insert_with(|| crate::engine::metadata::probe_video_rotation_degrees(&clip.path));
+        clip_rotations.insert(clip.input_index, rot);
+    }
+
+    let any_rotated = video_clips
+        .iter()
+        .any(|c| *clip_rotations.get(&c.input_index).unwrap_or(&0) != 0);
+    let seq_order = sorted_non_overlapping_video_indices(&video_clips);
+    let any_cpu_filters = video_clips
+        .iter()
+        .any(|c| clip_has_cpu_filters(c, transitions, use_cuda_pipeline));
+    let all_match_aspect = video_clips
+        .iter()
+        .all(|c| {
+            let rot = *clip_rotations.get(&c.input_index).unwrap_or(&0);
+            clip_matches_output_aspect(c, width, height, rot)
+        });
+    let has_seq_gaps = if let Some(ref order) = seq_order {
+        let mut cursor = 0.0f64;
+        let mut gap_found = false;
+        for &idx in order {
+            let clip = video_clips[idx];
+            if clip.start_sec - cursor > 0.05 {
+                gap_found = true;
+                break;
+            }
+            cursor = clip.start_sec + clip.duration_sec;
+        }
+        gap_found || (total_duration_secs - cursor > 0.05)
+    } else {
+        true
+    };
+
+    // Pure Zero-Copy CUDA concat: stays 100% in NVDEC -> scale_cuda / overlay_cuda -> NVENC VRAM surfaces
+    // Supports exact aspect, FitLetterbox (via overlay_cuda), Stretch, and sequential gaps.
+    let use_full_cuda_concat = use_cuda_pipeline
+        && !video_clips.is_empty()
+        && seq_order.is_some()
+        && !any_cpu_filters
+        && !any_rotated
+        && !has_adj_filters
+        && !has_master_filters
+        && !has_global_lut
+        && (all_match_aspect || scaling_mode != ScalingMode::FillCrop);
+
+    // Fast sequential Hybrid concat when clips don't overlap and have no alpha/overlay transitions
+    let can_use_seq_concat = seq_order.is_some()
+        && !video_clips.is_empty()
+        && transitions.is_empty()
+        && video_clips.iter().all(|c| !has_active_motion_or_keyframes(c));
+
+    if (use_cuda_pipeline || use_nvdec_decode) && !video_clips.is_empty() {
+        args.extend([
+            "-init_hw_device".to_string(),
+            "cuda=gpu:0".to_string(),
+            "-filter_hw_device".to_string(),
+            "gpu".to_string(),
+            "-filter_complex_threads".to_string(),
+            "0".to_string(),
+        ]);
+    } else {
+        args.extend([
+            "-filter_complex_threads".to_string(),
+            "0".to_string(),
+        ]);
+    }
+
+    // Inputs with trim and per-input CUDA hardware decode (+ autorotate-safe handling for rotated streams)
     for clip in active_clips {
         if clip.is_adjustment_layer || clip.path.is_empty() || clip.path == "adjustment_layer" {
             continue;
+        }
+        if use_nvdec_decode && clip.is_video {
+            let clip_rot = *clip_rotations.get(&clip.input_index).unwrap_or(&0);
+            if use_cuda_pipeline {
+                if clip_rot != 0 {
+                    // Preserve CUDA decode + GPU prescale BEFORE lightweight rotation on downscaled frames
+                    args.push("-noautorotate".to_string());
+                }
+                args.extend([
+                    "-hwaccel".to_string(),
+                    "cuda".to_string(),
+                    "-hwaccel_output_format".to_string(),
+                    "cuda".to_string(),
+                    "-hwaccel_device".to_string(),
+                    "gpu".to_string(),
+                    "-extra_hw_frames".to_string(),
+                    "16".to_string(),
+                ]);
+            } else {
+                // Keep NVDEC decode on GPU while allowing FFmpeg autorotate to bake rotation into frames
+                args.extend([
+                    "-hwaccel".to_string(),
+                    "cuda".to_string(),
+                    "-hwaccel_device".to_string(),
+                    "gpu".to_string(),
+                    "-extra_hw_frames".to_string(),
+                    "16".to_string(),
+                ]);
+            }
         }
         if clip.in_point_sec > 0.0 {
             args.push("-ss".to_string());
@@ -764,112 +1159,410 @@ fn run_ffmpeg_export_process<R: Runtime>(
         args.push(clip.path.clone());
     }
 
-    // Build -filter_complex
-    let video_clips: Vec<&ExportClipItem> = active_clips.iter().filter(|c| c.is_video && !c.is_adjustment_layer).collect();
-    let adjustment_clips: Vec<&ExportClipItem> = active_clips.iter().filter(|c| c.is_adjustment_layer).collect();
-    let audio_clips: Vec<&ExportClipItem> = active_clips.iter().filter(|c| c.has_audio && !c.is_adjustment_layer).collect();
-
     let mut filter_chains: Vec<String> = Vec::new();
 
     // 1. Video Filtergraph
-    let mut last_v = "v_base".to_string();
-    filter_chains.push(format!(
-        "color=c=black:s={}x{}:r={:.2}:d={:.3}[v_base]",
-        width, height, fps, total_duration_secs
-    ));
+    let mut last_v: String;
 
-    for (idx, clip) in video_clips.iter().enumerate() {
-        let v_scaled = format!("v_scaled_{}", idx);
-        let next_v = format!("v_layer_{}", idx);
-        let start = clip.start_sec;
-        let end = clip.start_sec + clip.duration_sec;
+    if use_full_cuda_concat {
+        let _ = has_seq_gaps;
+        let order = seq_order.as_ref().unwrap();
+        let mut concat_labels: Vec<String> = Vec::new();
+        let mut cursor_sec = 0.0f64;
 
-        let mut v_filters = Vec::new();
+        for (seg_idx, &clip_idx) in order.iter().enumerate() {
+            let clip = video_clips[clip_idx];
+            if clip.start_sec - cursor_sec > 0.05 {
+                let gap_dur = clip.start_sec - cursor_sec;
+                let gap_label = format!("v_cuda_gap_{}", seg_idx);
+                filter_chains.push(format!(
+                    "color=c=black:s=64x64:r={:.2}:d={:.3},format=nv12,hwupload_cuda,scale_cuda=w={}:h={}:passthrough=0:format=nv12,setsar=1,setpts=PTS-STARTPTS[{}]",
+                    fps, gap_dur, width, height, gap_label
+                ));
+                concat_labels.push(format!("[{}]", gap_label));
+            }
 
-        // 1. Speed retiming & optical flow
-        let speed_v = build_speed_video_filters(clip.speed_profile.as_ref());
-        v_filters.extend(speed_v);
-
-        // 2. Lens Effects (defish & blur)
-        let lens_v = build_lens_effects_filter_chain(clip.lens_effects.as_ref());
-        v_filters.extend(lens_v);
-
-        // 2b. Video Stabilization (Two-Pass VidStab / Deshake)
-        let stab_v = build_stabilization_filter_chain(clip.stabilization.as_ref());
-        v_filters.extend(stab_v);
-
-        // 3. Base scaling and standard aspect conform
-        v_filters.push(format!("scale={}:{}:force_original_aspect_ratio=decrease", width, height));
-        v_filters.push(format!("pad={}:{}:(ow-iw)/2:(oh-ih)/2", width, height));
-        v_filters.push("setsar=1".to_string());
-        v_filters.push(format!("fps=fps={:.2}", fps));
-        v_filters.push(format!("setpts=PTS-STARTPTS+{:.3}/TB", start));
-
-        // 4. Clip-level Pass: Apply Clip Color Grading (Profile or Legacy ColorCorrection)
-        if let Some(ref prof) = clip.color_grading {
-            v_filters.extend(build_color_grading_profile_filters(prof));
-        } else {
-            let color_corr = ColorCorrection {
-                brightness: clip.brightness.unwrap_or(0.0),
-                contrast: clip.contrast.unwrap_or(1.0),
-                saturation: clip.saturation.unwrap_or(1.0),
-                temperature: clip.temperature.unwrap_or(0.0),
-                lut_path: clip.lut_path.clone(),
+            let clip_rot = *clip_rotations.get(&clip.input_index).unwrap_or(&0);
+            let matches_aspect = clip_matches_output_aspect(clip, width, height, clip_rot);
+            let v_label = format!("v_cuda_{}", seg_idx);
+            let cuda_grading = collect_clip_cuda_grading_filters(clip);
+            let post_scale_grading = if cuda_grading.is_empty() {
+                String::new()
+            } else {
+                format!(",{}", cuda_grading.join(","))
             };
-            let color_filters = build_color_filter_chain(&color_corr);
-            v_filters.extend(color_filters);
+
+            if !matches_aspect && scaling_mode == ScalingMode::FitLetterbox {
+                let fg_label = format!("v_cuda_fg_{}", seg_idx);
+                let bg_label = format!("v_cuda_bg_{}", seg_idx);
+                filter_chains.push(format!(
+                    "[{}:v]fps=fps={:.2},scale_cuda=w={}:h={}:interp_algo=bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:format=nv12{}[{}]",
+                    clip.input_index, fps, width, height, post_scale_grading, fg_label
+                ));
+                filter_chains.push(format!(
+                    "color=c=black:s=64x64:r={:.2}:d={:.3},format=nv12,hwupload_cuda,scale_cuda=w={}:h={}:passthrough=0:format=nv12,setsar=1[{}]",
+                    fps, clip.duration_sec, width, height, bg_label
+                ));
+                filter_chains.push(format!(
+                    "[{}][{}]overlay_cuda=x=(W-w)/2:y=(H-h)/2:shortest=1,scale_cuda=w={}:h={}:passthrough=0:format=nv12,setsar=1,setpts=PTS-STARTPTS[{}]",
+                    bg_label, fg_label, width, height, v_label
+                ));
+            } else {
+                filter_chains.push(format!(
+                    "[{}:v]fps=fps={:.2},scale_cuda=w={}:h={}:interp_algo=bilinear:passthrough=0:format=nv12{},setsar=1,setpts=PTS-STARTPTS[{}]",
+                    clip.input_index, fps, width, height, post_scale_grading, v_label
+                ));
+            }
+            concat_labels.push(format!("[{}]", v_label));
+            cursor_sec = clip.start_sec + clip.duration_sec;
         }
 
-        // 5. Track-level Pass: If parent track has track_grading, apply immediately after clip stream
-        if let Some(ref t_prof) = clip.track_grading {
-            v_filters.extend(build_color_grading_profile_filters(t_prof));
+        let tail_gap = total_duration_secs - cursor_sec;
+        if tail_gap > 0.05 {
+            let tail_label = "v_cuda_gap_tail".to_string();
+            filter_chains.push(format!(
+                "color=c=black:s=64x64:r={:.2}:d={:.3},format=nv12,hwupload_cuda,scale_cuda=w={}:h={}:passthrough=0:format=nv12,setsar=1,setpts=PTS-STARTPTS[{}]",
+                fps, tail_gap, width, height, tail_label
+            ));
+            concat_labels.push(format!("[{}]", tail_label));
         }
 
-        // 6. Transition in from prior clip on the same track
-        if let Some(trans) = transitions.iter().find(|t| t.to_clip_id == clip.id) {
-            let dur = trans.duration.min(clip.duration_sec * 0.5).max(0.1);
-            match trans.transition_type.to_lowercase().as_str() {
-                "fade" | "dip_black" | "black" => {
-                    v_filters.push(format!("fade=t=in:st={:.3}:d={:.3}:alpha=1", start, dur));
+        if concat_labels.len() == 1 {
+            last_v = concat_labels[0]
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string();
+        } else {
+            let v_cat = "v_cuda_cat".to_string();
+            filter_chains.push(format!(
+                "{}concat=n={}:v=1:a=0,scale_cuda=w={}:h={}:passthrough=0:format=nv12[{}]",
+                concat_labels.join(""),
+                concat_labels.len(),
+                width,
+                height,
+                v_cat
+            ));
+            last_v = v_cat;
+        }
+    } else if can_use_seq_concat {
+        let order = seq_order.as_ref().unwrap();
+        let mut concat_labels: Vec<String> = Vec::new();
+        let mut cursor_sec: f64 = 0.0;
+
+        for (seg_idx, &clip_idx) in order.iter().enumerate() {
+            let clip = video_clips[clip_idx];
+            let gap = clip.start_sec - cursor_sec;
+            if gap > 0.05 {
+                let gap_label = format!("v_gap_{}", seg_idx);
+                filter_chains.push(format!(
+                    "color=c=black:s={}x{}:r={:.2}:d={:.3},format=nv12,setsar=1[{}]",
+                    width, height, fps, gap, gap_label
+                ));
+                concat_labels.push(format!("[{}]", gap_label));
+            }
+
+            let v_label = format!("v_seq_{}", seg_idx);
+            let mut v_filters = Vec::new();
+            let lens_v = build_lens_effects_filter_chain(clip.lens_effects.as_ref());
+            let stab_v = build_stabilization_filter_chain(clip.stabilization.as_ref());
+            let has_fullres_spatial = !lens_v.is_empty() || !stab_v.is_empty();
+            let clip_rot = *clip_rotations.get(&clip.input_index).unwrap_or(&0);
+            let clip_cuda_surface = use_cuda_pipeline;
+            let matches_aspect = clip_matches_output_aspect(clip, width, height, clip_rot);
+            let (eff_sw, eff_sh) = clip_effective_dims(clip, clip_rot);
+            let exact_same_dims = matches_aspect
+                && eff_sw == Some(width)
+                && eff_sh == Some(height);
+            let can_cuda_prescale = clip_cuda_surface && !has_fullres_spatial;
+            let cuda_grading = if clip_cuda_surface {
+                collect_clip_cuda_grading_filters(clip)
+            } else {
+                Vec::new()
+            };
+            let cuda_clarity_applied = !cuda_grading.is_empty();
+
+            if can_cuda_prescale {
+                push_cuda_prescale_and_download(
+                    &mut v_filters,
+                    width,
+                    height,
+                    scaling_mode,
+                    matches_aspect,
+                    exact_same_dims,
+                    Some(fps),
+                    clip_rot,
+                    &cuda_grading,
+                );
+                v_filters.extend(build_speed_video_filters(clip.speed_profile.as_ref()));
+                v_filters.push("setsar=1".to_string());
+                v_filters.push("setpts=PTS-STARTPTS".to_string());
+            } else {
+                if clip_cuda_surface {
+                    v_filters.push(format!("fps=fps={:.2}", fps));
+                    v_filters.extend(cuda_grading);
+                    v_filters.push("hwdownload".to_string());
+                    v_filters.push("format=nv12".to_string());
+                    push_rotation_filter(&mut v_filters, clip_rot);
                 }
-                "fadewhite" | "dip_white" | "white" => {
-                    v_filters.push(format!("fade=t=in:st={:.3}:d={:.3}:color=white:alpha=1", start, dur));
+                v_filters.extend(build_speed_video_filters(clip.speed_profile.as_ref()));
+                v_filters.extend(lens_v);
+                v_filters.extend(stab_v);
+                v_filters.extend(build_canvas_scaling_filters(
+                    width,
+                    height,
+                    scaling_mode,
+                    matches_aspect,
+                    exact_same_dims,
+                    has_fullres_spatial,
+                ));
+                if !clip_cuda_surface {
+                    v_filters.push("format=nv12".to_string());
+                    v_filters.push(format!("fps=fps={:.2}", fps));
                 }
-                "dissolve" | "crossdissolve" | _ => {
-                    v_filters.push(format!("fade=t=in:st={:.3}:d={:.3}:alpha=1", start, dur));
+                v_filters.push("setsar=1".to_string());
+                v_filters.push("setpts=PTS-STARTPTS".to_string());
+            }
+
+            if let Some(ref prof) = clip.color_grading {
+                v_filters.extend(build_color_grading_profile_cpu_filters(prof, cuda_clarity_applied));
+            } else {
+                let color_corr = ColorCorrection {
+                    brightness: clip.brightness.unwrap_or(0.0),
+                    contrast: clip.contrast.unwrap_or(1.0),
+                    saturation: clip.saturation.unwrap_or(1.0),
+                    temperature: clip.temperature.unwrap_or(0.0),
+                    lut_path: clip.lut_path.clone(),
+                };
+                v_filters.extend(build_color_filter_chain(&color_corr));
+            }
+            if let Some(ref t_prof) = clip.track_grading {
+                v_filters.extend(build_color_grading_profile_cpu_filters(t_prof, cuda_clarity_applied));
+            }
+
+            let (v_fade_in, v_fade_out) = resolved_video_fades(clip);
+            if v_fade_in > 0.01 {
+                v_filters.push(format!("fade=t=in:st=0:d={:.3}", v_fade_in));
+            }
+            if v_fade_out > 0.01 {
+                let fade_out_st = (clip.duration_sec - v_fade_out).max(0.0);
+                v_filters.push(format!("fade=t=out:st={:.3}:d={:.3}", fade_out_st, v_fade_out));
+            }
+
+            filter_chains.push(format!(
+                "[{}:v]{}[{}]",
+                clip.input_index,
+                v_filters.join(","),
+                v_label
+            ));
+            concat_labels.push(format!("[{}]", v_label));
+            cursor_sec = clip.start_sec + clip.duration_sec;
+        }
+
+        let tail_gap = total_duration_secs - cursor_sec;
+        if tail_gap > 0.05 {
+            let tail_label = "v_gap_tail".to_string();
+            filter_chains.push(format!(
+                "color=c=black:s={}x{}:r={:.2}:d={:.3},format=nv12,setsar=1[{}]",
+                width, height, fps, tail_gap, tail_label
+            ));
+            concat_labels.push(format!("[{}]", tail_label));
+        }
+
+        if concat_labels.len() == 1 {
+            last_v = concat_labels[0]
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string();
+        } else {
+            let v_cat = "v_seq_cat".to_string();
+            filter_chains.push(format!(
+                "{}concat=n={}:v=1:a=0[{}]",
+                concat_labels.join(""),
+                concat_labels.len(),
+                v_cat
+            ));
+            last_v = v_cat;
+        }
+    } else {
+        last_v = "v_base".to_string();
+        filter_chains.push(format!(
+            "color=c=black:s={}x{}:r={:.2}:d={:.3}[v_base]",
+            width, height, fps, total_duration_secs
+        ));
+
+        for (idx, clip) in video_clips.iter().enumerate() {
+            let v_scaled = format!("v_scaled_{}", idx);
+            let next_v = format!("v_layer_{}", idx);
+            let start = clip.start_sec;
+            let end = clip.start_sec + clip.duration_sec;
+
+            let mut v_filters = Vec::new();
+            let lens_v = build_lens_effects_filter_chain(clip.lens_effects.as_ref());
+            let stab_v = build_stabilization_filter_chain(clip.stabilization.as_ref());
+            let clip_rot = *clip_rotations.get(&clip.input_index).unwrap_or(&0);
+            let clip_cuda_surface = use_cuda_pipeline;
+            let matches_aspect = clip_matches_output_aspect(clip, width, height, clip_rot);
+            let (eff_sw, eff_sh) = clip_effective_dims(clip, clip_rot);
+            let exact_same_dims = matches_aspect
+                && eff_sw == Some(width)
+                && eff_sh == Some(height);
+
+            let has_scale_kf = clip
+                .keyframe_tracks
+                .as_ref()
+                .map_or(false, |ts| ts.iter().any(|t| t.property == "scale" && t.keyframes.len() > 1));
+            let can_cuda_prescale = clip_cuda_surface
+                && lens_v.is_empty()
+                && stab_v.is_empty()
+                && !has_scale_kf;
+            let cuda_grading = if clip_cuda_surface {
+                collect_clip_cuda_grading_filters(clip)
+            } else {
+                Vec::new()
+            };
+            let cuda_clarity_applied = !cuda_grading.is_empty();
+
+            let has_fullres_spatial = !lens_v.is_empty() || !stab_v.is_empty();
+            if can_cuda_prescale {
+                push_cuda_prescale_and_download(
+                    &mut v_filters,
+                    width,
+                    height,
+                    scaling_mode,
+                    matches_aspect,
+                    exact_same_dims,
+                    Some(fps),
+                    clip_rot,
+                    &cuda_grading,
+                );
+                v_filters.extend(build_speed_video_filters(clip.speed_profile.as_ref()));
+                v_filters.push("setsar=1".to_string());
+            } else {
+                if clip_cuda_surface {
+                    v_filters.push(format!("fps=fps={:.2}", fps));
+                    v_filters.extend(cuda_grading);
+                    v_filters.push("hwdownload".to_string());
+                    v_filters.push("format=nv12".to_string());
+                    push_rotation_filter(&mut v_filters, clip_rot);
+                }
+                v_filters.extend(build_speed_video_filters(clip.speed_profile.as_ref()));
+                v_filters.extend(lens_v);
+                v_filters.extend(stab_v);
+                v_filters.extend(build_canvas_scaling_filters(
+                    width,
+                    height,
+                    scaling_mode,
+                    matches_aspect,
+                    exact_same_dims,
+                    has_fullres_spatial || clip.scale.unwrap_or(1.0) > 1.01,
+                ));
+                if !clip_cuda_surface {
+                    v_filters.push("format=nv12".to_string());
+                    v_filters.push(format!("fps=fps={:.2}", fps));
+                }
+                v_filters.push("setsar=1".to_string());
+            }
+
+            if let Some(ref prof) = clip.color_grading {
+                v_filters.extend(build_color_grading_profile_cpu_filters(prof, cuda_clarity_applied));
+            } else {
+                let color_corr = ColorCorrection {
+                    brightness: clip.brightness.unwrap_or(0.0),
+                    contrast: clip.contrast.unwrap_or(1.0),
+                    saturation: clip.saturation.unwrap_or(1.0),
+                    temperature: clip.temperature.unwrap_or(0.0),
+                    lut_path: clip.lut_path.clone(),
+                };
+                v_filters.extend(build_color_filter_chain(&color_corr));
+            }
+
+            if let Some(ref t_prof) = clip.track_grading {
+                v_filters.extend(build_color_grading_profile_cpu_filters(t_prof, cuda_clarity_applied));
+            }
+
+            // Apply clip-relative transform & keyframed opacity before shifting PTS to timeline `start`
+            v_filters.push("setpts=PTS-STARTPTS".to_string());
+            let (transform_filters, overlay_x, overlay_y) = build_motion_transform_filters(
+                clip.scale,
+                clip.position_x,
+                clip.position_y,
+                clip.rotation,
+                clip.opacity,
+                clip.keyframe_tracks.as_deref(),
+                width,
+                height,
+            );
+            v_filters.extend(transform_filters);
+
+            if start > 0.001 {
+                v_filters.push(format!("setpts=PTS+{:.3}/TB", start));
+            }
+
+            if let Some(trans) = transitions.iter().find(|t| t.to_clip_id == clip.id) {
+                let dur = trans.duration.min(clip.duration_sec * 0.5).max(0.1);
+                match trans.transition_type.to_lowercase().as_str() {
+                    "fadewhite" | "dip_white" | "white" => {
+                        v_filters.push(format!("fade=t=in:st={:.3}:d={:.3}:color=white:alpha=1", start, dur));
+                    }
+                    _ => {
+                        v_filters.push(format!("fade=t=in:st={:.3}:d={:.3}:alpha=1", start, dur));
+                    }
                 }
             }
+
+            if let Some(trans) = transitions.iter().find(|t| t.from_clip_id == clip.id) {
+                let dur = trans.duration.min(clip.duration_sec * 0.5).max(0.1);
+                v_filters.push(format!("fade=t=out:st={:.3}:d={:.3}:alpha=1", (end - dur).max(start), dur));
+            }
+
+            let (v_fade_in, v_fade_out) = resolved_video_fades(clip);
+            if v_fade_in > 0.01 || v_fade_out > 0.01 {
+                let has_underlay_at_in = video_clips[..idx]
+                    .iter()
+                    .any(|u| start >= u.start_sec - 0.02 && start < u.start_sec + u.duration_sec - 0.02);
+                let has_underlay_at_out = video_clips[..idx]
+                    .iter()
+                    .any(|u| end > u.start_sec + 0.02 && end <= u.start_sec + u.duration_sec + 0.02);
+                let needs_alpha = has_underlay_at_in || has_underlay_at_out || clip.opacity.unwrap_or(1.0) < 0.999;
+
+                if needs_alpha {
+                    v_filters.push("format=yuva420p".to_string());
+                    if v_fade_in > 0.01 {
+                        v_filters.push(format!("fade=t=in:st={:.3}:d={:.3}:alpha=1", start, v_fade_in));
+                    }
+                    if v_fade_out > 0.01 {
+                        v_filters.push(format!(
+                            "fade=t=out:st={:.3}:d={:.3}:alpha=1",
+                            (end - v_fade_out).max(start),
+                            v_fade_out
+                        ));
+                    }
+                } else {
+                    // Fading over black base: fast in-place luma/chroma fade without yuva420p conversion
+                    if v_fade_in > 0.01 {
+                        v_filters.push(format!("fade=t=in:st={:.3}:d={:.3}", start, v_fade_in));
+                    }
+                    if v_fade_out > 0.01 {
+                        v_filters.push(format!(
+                            "fade=t=out:st={:.3}:d={:.3}",
+                            (end - v_fade_out).max(start),
+                            v_fade_out
+                        ));
+                    }
+                }
+            }
+
+            filter_chains.push(format!(
+                "[{}:v]{}[{}]",
+                clip.input_index, v_filters.join(","), v_scaled
+            ));
+
+            filter_chains.push(format!(
+                "[{}][{}]overlay={}:{}:enable='between(t,{:.3},{:.3})':eof_action=pass[{}]",
+                last_v, v_scaled, overlay_x, overlay_y, start, end, next_v
+            ));
+            last_v = next_v;
         }
-
-        // Transition out to next clip on the same track
-        if let Some(trans) = transitions.iter().find(|t| t.from_clip_id == clip.id) {
-            let dur = trans.duration.min(clip.duration_sec * 0.5).max(0.1);
-            v_filters.push(format!("fade=t=out:st={:.3}:d={:.3}:alpha=1", (end - dur).max(start), dur));
-        }
-
-        // 7. Motion transforms & Keyframing (scale, rotate, opacity, position overlay)
-        let (transform_filters, overlay_x, overlay_y) = build_motion_transform_filters(
-            clip.scale,
-            clip.position_x,
-            clip.position_y,
-            clip.rotation,
-            clip.opacity,
-            clip.keyframe_tracks.as_deref(),
-            width,
-            height,
-        );
-        v_filters.extend(transform_filters);
-
-        filter_chains.push(format!(
-            "[{}:v]{}[{}]",
-            clip.input_index, v_filters.join(","), v_scaled
-        ));
-
-        filter_chains.push(format!(
-            "[{}][{}]overlay={}:{}:enable='between(t,{:.3},{:.3})':eof_action=pass[{}]",
-            last_v, v_scaled, overlay_x, overlay_y, start, end, next_v
-        ));
-        last_v = next_v;
     }
 
     // 8. Adjustment Layer Pass: Apply active adjustment layers directly over composited stream
@@ -888,7 +1581,6 @@ fn run_ffmpeg_export_process<R: Runtime>(
     }
 
     // 9. Master Pass: Chain timeline.master_grading directly before final encoder
-    let master_grading = ipc_config.project.as_ref().and_then(|p| p.master_grading.as_ref());
     if let Some(prof) = master_grading {
         let master_filters = build_color_grading_profile_filters(prof);
         if !master_filters.is_empty() {
@@ -900,12 +1592,22 @@ fn run_ffmpeg_export_process<R: Runtime>(
 
     // Apply global project 3D LUT if requested
     if let Some(ref lut_path) = ipc_config.applied_lut_path {
-        if !lut_path.trim().is_empty() {
-            let escaped_lut = escape_ffmpeg_filter_path(Path::new(lut_path));
+        let trimmed = lut_path.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with("builtin://") {
+            let escaped_lut = escape_ffmpeg_filter_path(Path::new(trimmed));
             let v_lut = "v_lut".to_string();
             filter_chains.push(format!("[{}]{}[{}]", last_v, format!("lut3d=file='{}'", escaped_lut), v_lut));
             last_v = v_lut;
         }
+    }
+
+    // Keep final encoder frame upload on GPU VRAM when CUDA device is active
+    let uses_cuda_surface_out = use_full_cuda_concat
+        || ((use_cuda_pipeline || use_nvdec_decode) && !video_clips.is_empty());
+    if !use_full_cuda_concat && uses_cuda_surface_out {
+        let v_nvenc_in = "v_nvenc_in".to_string();
+        filter_chains.push(format!("[{}]format=nv12,hwupload_cuda[{}]", last_v, v_nvenc_in));
+        last_v = v_nvenc_in;
     }
 
     // 2. Audio Filtergraph
@@ -919,9 +1621,36 @@ fn run_ffmpeg_export_process<R: Runtime>(
             let delay_ms = (clip.start_sec * 1000.0).round() as i64;
             let mut a_filters = Vec::new();
 
+            // Reset trimmed audio timestamps to 0 so afade in/out envelopes align accurately
+            a_filters.push("asetpts=PTS-STARTPTS".to_string());
+
             // Speed audio tempo cascading or pitch correction
             let speed_a = build_speed_audio_filters(clip.speed_profile.as_ref());
             a_filters.extend(speed_a);
+
+            // Clip-local Fade In / Fade Out envelopes (applied before timeline adelay so t=0..duration matches)
+            if let Some(ref ap) = clip.audio_processing {
+                let dur = clip.duration_sec.max(0.0);
+                let mut fade_in = ap.fade_in_seconds.unwrap_or(0.0).max(0.0);
+                let mut fade_out = ap.fade_out_seconds.unwrap_or(0.0).max(0.0);
+                if dur > 0.02 && fade_in + fade_out > dur {
+                    let ratio = dur / (fade_in + fade_out);
+                    fade_in *= ratio;
+                    fade_out *= ratio;
+                }
+                if fade_in > 0.01 {
+                    let curve = map_audio_fade_curve(ap.fade_in_curve.as_deref());
+                    a_filters.push(format!("afade=t=in:ss=0:d={:.3}:curve={}", fade_in, curve));
+                }
+                if fade_out > 0.01 {
+                    let curve = map_audio_fade_curve(ap.fade_out_curve.as_deref());
+                    let fade_out_start = (dur - fade_out).max(0.0);
+                    a_filters.push(format!(
+                        "afade=t=out:st={:.3}:d={:.3}:curve={}",
+                        fade_out_start, fade_out, curve
+                    ));
+                }
+            }
 
             a_filters.push(format!("adelay={}|{}", delay_ms, delay_ms));
 
@@ -938,7 +1667,8 @@ fn run_ffmpeg_export_process<R: Runtime>(
             if let Some(ref ap) = clip.audio_processing {
                 if ap.high_pass_enabled == Some(true) {
                     let hp_hz = ap.high_pass_hz.unwrap_or(80.0).clamp(20.0, 500.0);
-                    a_filters.push(format!("highpass=f={:.0}", hp_hz));
+                    // Cascaded 4th-order (-24 dB/oct) Linkwitz-Riley high-pass matching Web Audio DSP preview
+                    a_filters.push(format!("highpass=f={:.0},highpass=f={:.0}", hp_hz, hp_hz));
                 }
                 if ap.bass_gain.abs() > 0.05 {
                     a_filters.push(format!("bass=g={:.1}:f=100", ap.bass_gain.clamp(-15.0, 15.0)));
@@ -1005,14 +1735,29 @@ fn run_ffmpeg_export_process<R: Runtime>(
     // Encoder parameters
     match codec {
         "h264_nvenc" => {
-            args.extend([
-                "-c:v".to_string(), "h264_nvenc".to_string(),
-                "-gpu".to_string(), "0".to_string(),
-                "-preset".to_string(), "p4".to_string(),
-                "-tune".to_string(), "hq".to_string(),
-                "-cq".to_string(), "23".to_string(),
-                "-pix_fmt".to_string(), "yuv420p".to_string(),
-            ]);
+            if uses_cuda_surface_out {
+                // Zero-copy CUDA surface output directly from GPU VRAM into NVENC (no CPU pix_fmt conversion)
+                args.extend([
+                    "-r".to_string(), format!("{:.2}", fps),
+                    "-fps_mode".to_string(), "cfr".to_string(),
+                    "-c:v".to_string(), "h264_nvenc".to_string(),
+                    "-gpu".to_string(), "0".to_string(),
+                    "-preset".to_string(), "p1".to_string(),
+                    "-rc".to_string(), "vbr".to_string(),
+                    "-cq".to_string(), "23".to_string(),
+                    "-b:v".to_string(), "0".to_string(),
+                ]);
+            } else {
+                args.extend([
+                    "-c:v".to_string(), "h264_nvenc".to_string(),
+                    "-gpu".to_string(), "0".to_string(),
+                    "-preset".to_string(), "p1".to_string(),
+                    "-rc".to_string(), "vbr".to_string(),
+                    "-cq".to_string(), "23".to_string(),
+                    "-b:v".to_string(), "0".to_string(),
+                    "-pix_fmt".to_string(), "nv12".to_string(),
+                ]);
+            }
         }
         "h264_qsv" => {
             args.extend([
@@ -1046,13 +1791,15 @@ fn run_ffmpeg_export_process<R: Runtime>(
     args.extend([
         "-c:a".to_string(), "aac".to_string(),
         "-b:a".to_string(), "192k".to_string(),
+        "-max_muxing_queue_size".to_string(), "4096".to_string(),
         "-movflags".to_string(), "+faststart".to_string(),
+        "-nostats".to_string(),
         "-progress".to_string(), "pipe:1".to_string(),
     ]);
 
     args.push(ipc_config.output_path.clone());
 
-    // Launch FFmpeg process with pipe:1 for real-time progress
+    // Launch FFmpeg process with pipe:1 for real-time progress and null stdin
     let mut cmd = StdCommand::new(ffmpeg_bin);
     cmd.args(&args);
 
@@ -1062,6 +1809,7 @@ fn run_ffmpeg_export_process<R: Runtime>(
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
 
+    cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
@@ -1075,6 +1823,21 @@ fn run_ffmpeg_export_process<R: Runtime>(
     let stdout = child.stdout.take().ok_or_else(|| {
         (false, "Failed to capture ffmpeg stdout".to_string())
     })?;
+
+    // Drain stderr concurrently on a dedicated thread to prevent Windows 64KB pipe deadlock
+    let stderr_handle = child.stderr.take().map(|err_pipe| {
+        std::thread::spawn(move || {
+            let mut tail_lines = std::collections::VecDeque::with_capacity(120);
+            let err_reader = BufReader::new(err_pipe);
+            for line in err_reader.lines().map_while(Result::ok) {
+                if tail_lines.len() >= 120 {
+                    tail_lines.pop_front();
+                }
+                tail_lines.push_back(line);
+            }
+            tail_lines.into_iter().collect::<Vec<_>>().join("\n")
+        })
+    });
 
     let start_time = Instant::now();
     let reader = BufReader::new(stdout);
@@ -1116,6 +1879,16 @@ fn run_ffmpeg_export_process<R: Runtime>(
                         );
                     }
                 }
+            } else if trimmed == "progress=end" {
+                let _ = app.emit(
+                    "export-progress",
+                    ExportProgress {
+                        percentage: 99.5,
+                        current_frame,
+                        fps: current_fps,
+                        eta_seconds: Some(0.0),
+                    },
+                );
             }
         }
     }
@@ -1126,19 +1899,19 @@ fn run_ffmpeg_export_process<R: Runtime>(
     })?;
     crate::engine::process_manager::unregister_process(child_pid);
 
-    if !status.success() {
-        let stderr_out = child.stderr.take().map(|s| {
-            let mut buf = String::new();
-            let _ = std::io::Read::read_to_string(&mut std::io::BufReader::new(s), &mut buf);
-            buf
-        }).unwrap_or_default();
+    let stderr_out = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
 
-        let is_hw_error = codec != "libx264"
-            && (stderr_out.contains("Device creation failed")
-                || stderr_out.contains("Cannot load nvcuda")
-                || stderr_out.contains("No NVENC capable devices")
-                || stderr_out.contains("Function not implemented")
-                || stderr_out.contains("Error while opening encoder"));
+    if !status.success() {
+        let is_hw_error = gpu_mode == GpuPipelineMode::CudaAccelerated
+            || gpu_mode == GpuPipelineMode::NvdecHybrid
+            || (codec != "libx264"
+                && (stderr_out.contains("Device creation failed")
+                    || stderr_out.contains("Cannot load nvcuda")
+                    || stderr_out.contains("No NVENC capable devices")
+                    || stderr_out.contains("Function not implemented")
+                    || stderr_out.contains("Error while opening encoder")));
 
         return Err((is_hw_error, format!("FFmpeg render failed (codec: {}): {}", codec, stderr_out)));
     }

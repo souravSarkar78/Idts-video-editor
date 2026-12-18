@@ -160,9 +160,12 @@ export const TimelineAudioPlayer: React.FC = () => {
           ceilingDb: activeClip.audioProcessing?.ceilingDb,
         });
 
-        const cachedBuf = getCachedAudioBuffer(activeClip.filePath);
+        const rawAudioPath = (np?.noiseReductionEnabled && np?.denoisedAudioPath)
+          ? np.denoisedAudioPath
+          : activeClip.filePath;
+        const cachedBuf = getCachedAudioBuffer(rawAudioPath);
         if (!cachedBuf) {
-          loadAudioBuffer(activeClip.filePath);
+          loadAudioBuffer(rawAudioPath);
         }
 
         const lastTarget = lastTargetTimes.current[track.id] ?? targetTime;
@@ -173,11 +176,11 @@ export const TimelineAudioPlayer: React.FC = () => {
           unlockAudioContext();
 
           if (cachedBuf) {
-            // Buffer is available: Route pure audio through 3-Band EQ and Stereo Panner
-            if (!isTrackBufferActive(track.id) || isSeekJump) {
-              startTrackBufferPlayback(track.id, cachedBuf, targetTime);
+            // Buffer is available: Route pure audio through cascaded HPF, 3-Band EQ, Panner, and Limiter
+            if (!isTrackBufferActive(track.id, rawAudioPath) || isSeekJump) {
+              startTrackBufferPlayback(track.id, cachedBuf, targetTime, rawAudioPath);
             }
-            // Silence HTML audio element so we only hear the parametric EQ
+            // Silence HTML audio element so we only hear the DSP chain
             audio.muted = true;
             audio.volume = 0;
           } else {

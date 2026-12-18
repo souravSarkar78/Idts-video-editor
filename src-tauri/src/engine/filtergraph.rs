@@ -7,9 +7,56 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::models::ipc::{
-    ColorCorrection, ColorGradingProfile, KeyframeTrack, LensEffects, SpeedProfile,
-    StabilizationSettings,
+    normalize_even_dimension, ColorCorrection, ColorGradingProfile, KeyframeTrack, LensEffects,
+    ScalingMode, SpeedProfile, StabilizationSettings,
 };
+
+/// Builds FFmpeg video scaling/pad/crop filters adapting a clip to `(proj_w, proj_h)`
+/// according to the project's `ScalingMode`.
+pub fn build_canvas_scaling_filters(
+    proj_w: u32,
+    proj_h: u32,
+    scaling_mode: ScalingMode,
+    matches_aspect: bool,
+    exact_same_dims: bool,
+    force_rescale: bool,
+) -> Vec<String> {
+    let w = normalize_even_dimension(proj_w, 16);
+    let h = normalize_even_dimension(proj_h, 16);
+    let mut filters = Vec::new();
+
+    match scaling_mode {
+        ScalingMode::FitLetterbox => {
+            if !exact_same_dims || force_rescale {
+                filters.push(format!(
+                    "scale=w={}:h={}:flags=fast_bilinear:force_original_aspect_ratio=decrease",
+                    w, h
+                ));
+            }
+            if !matches_aspect || force_rescale {
+                filters.push(format!("pad={}:{}:(ow-iw)/2:(oh-ih)/2:black", w, h));
+            }
+        }
+        ScalingMode::FillCrop => {
+            if !exact_same_dims || force_rescale {
+                filters.push(format!(
+                    "scale=w={}:h={}:flags=fast_bilinear:force_original_aspect_ratio=increase",
+                    w, h
+                ));
+                if !matches_aspect || force_rescale {
+                    filters.push(format!("crop={}:{}:(iw-ow)/2:(ih-oh)/2", w, h));
+                }
+            }
+        }
+        ScalingMode::Stretch => {
+            if !exact_same_dims || force_rescale {
+                filters.push(format!("scale=w={}:h={}:flags=fast_bilinear", w, h));
+            }
+        }
+    }
+
+    filters
+}
 
 /// Builds video filter expression tokens for color correction, temperature, and 3D LUT.
 ///
@@ -48,10 +95,10 @@ pub fn build_color_filter_chain(color: &ColorCorrection) -> Vec<String> {
         }
     }
 
-    // 3. 3D LUT (.cube)
+    // 3. 3D LUT (.cube) - ignore virtual `builtin://` preset identifiers which have no disk .cube file
     if let Some(ref lut) = color.lut_path {
         let trimmed = lut.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && !trimmed.starts_with("builtin://") {
             let escaped = escape_ffmpeg_filter_path(Path::new(trimmed));
             filters.push(format!("lut3d=file='{}'", escaped));
         }
@@ -180,10 +227,39 @@ fn hue_sat_to_rgb_offset(hue_deg: f32, sat_pct: f32) -> (f32, f32, f32) {
     (r.clamp(-1.0, 1.0), g.clamp(-1.0, 1.0), b.clamp(-1.0, 1.0))
 }
 
+/// Builds CUDA GPU-offloadable grading filters (currently `bilateral_cuda` for negative Clarity softening)
+/// so they execute directly in GPU VRAM before any CPU download or final encode.
+pub fn build_color_grading_cuda_filters(profile: &ColorGradingProfile) -> Vec<String> {
+    let mut filters = Vec::new();
+    if profile.clarity < -0.5 {
+        let norm = (profile.clarity.abs() / 100.0).clamp(0.0, 1.0);
+        let sigma_s = 1.5 + norm * 3.5;
+        let sigma_r = 0.08 + norm * 0.14;
+        filters.push(format!(
+            "bilateral_cuda=window_size=5:sigmaS={:.2}:sigmaR={:.3}",
+            sigma_s, sigma_r
+        ));
+    }
+    filters
+}
+
 /// Builds dynamic video filter expressions for Phase 7 Hierarchical Color Grading Profiles.
 /// Includes Primaries & Balance, 3-Way Wheels, Spline Curves, HSL Secondary Qualifier,
 /// Split-Toning, and 3D LUTs.
 pub fn build_color_grading_profile_filters(profile: &ColorGradingProfile) -> Vec<String> {
+    build_color_grading_cpu_filters_internal(profile, false)
+}
+
+/// Same as `build_color_grading_profile_filters`, skipping CPU negative-Clarity blur when
+/// already executed on GPU via `build_color_grading_cuda_filters`.
+pub fn build_color_grading_profile_cpu_filters(profile: &ColorGradingProfile, cuda_clarity_applied: bool) -> Vec<String> {
+    build_color_grading_cpu_filters_internal(profile, cuda_clarity_applied)
+}
+
+fn build_color_grading_cpu_filters_internal(
+    profile: &ColorGradingProfile,
+    cuda_clarity_applied: bool,
+) -> Vec<String> {
     let mut filters = Vec::new();
 
     // 1. Primaries, Exposure, Whites, Blacks, Contrast, Saturation & Vibrance
@@ -329,10 +405,48 @@ pub fn build_color_grading_profile_filters(profile: &ColorGradingProfile) -> Vec
         }
     }
 
-    // 5. 3D LUT (.cube)
+    // 5. Optical & Finishing Effects (Sharpen, Clarity, Particles/Grain, Fade, Vignette)
+    if profile.sharpen > 0.5 {
+        let amount = (profile.sharpen / 100.0).clamp(0.0, 1.0) * 1.4;
+        filters.push(format!(
+            "unsharp=luma_msize_x=3:luma_msize_y=3:luma_amount={:.2}",
+            amount
+        ));
+    }
+    if profile.clarity > 0.5 {
+        let amount = (profile.clarity / 100.0).clamp(0.0, 1.0) * 0.9;
+        filters.push(format!(
+            "unsharp=luma_msize_x=3:luma_msize_y=3:luma_amount={:.2}",
+            amount
+        ));
+    } else if profile.clarity < -0.5 && !cuda_clarity_applied {
+        let amount = (profile.clarity.abs() / 100.0).clamp(0.0, 1.0) * 1.0;
+        filters.push(format!(
+            "unsharp=luma_msize_x=5:luma_msize_y=5:luma_amount=-{:.2}",
+            amount
+        ));
+    }
+    if profile.particles > 0.5 {
+        let strength = ((profile.particles / 100.0).clamp(0.0, 1.0) * 26.0).clamp(1.0, 26.0);
+        filters.push(format!("noise=alls={:.0}:allf=u", strength));
+    }
+    if profile.fade > 0.5 {
+        let black_lift = (profile.fade / 100.0).clamp(0.0, 1.0) * 0.16;
+        let mid_lift = 0.5 + black_lift * 0.25;
+        filters.push(format!(
+            "curves=master='0/{:.3} 0.5/{:.3} 1/1'",
+            black_lift, mid_lift
+        ));
+    }
+    if profile.vignette > 0.5 {
+        let angle = (profile.vignette / 100.0).clamp(0.0, 1.0) * 1.15;
+        filters.push(format!("vignette=angle={:.3}", angle));
+    }
+
+    // 6. 3D LUT (.cube) - ignore virtual `builtin://` preset identifiers which have no disk .cube file
     if let Some(ref lut) = profile.lut_path {
         let trimmed = lut.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && !trimmed.starts_with("builtin://") {
             let escaped = escape_ffmpeg_filter_path(Path::new(trimmed));
             filters.push(format!("lut3d=file='{}'", escaped));
         }
@@ -1675,5 +1789,76 @@ Encoders:
         assert!(filters.iter().any(|f| f.contains("colorchannelmixer=")));
         assert_eq!(overlay_x, "(W-w)/2+50.0");
         assert_eq!(overlay_y, "(H-h)/2+-30.0");
+    }
+
+    #[test]
+    fn test_canvas_scaling_modes_dynamic_resolutions() {
+        let fit = build_canvas_scaling_filters(
+            1080,
+            1920,
+            ScalingMode::FitLetterbox,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            fit,
+            vec![
+                "scale=w=1080:h=1920:flags=fast_bilinear:force_original_aspect_ratio=decrease",
+                "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black",
+            ]
+        );
+
+        let fill = build_canvas_scaling_filters(
+            1081,
+            1920,
+            ScalingMode::FillCrop,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            fill,
+            vec![
+                "scale=w=1082:h=1920:flags=fast_bilinear:force_original_aspect_ratio=increase",
+                "crop=1082:1920:(iw-ow)/2:(ih-oh)/2",
+            ]
+        );
+
+        let stretch = build_canvas_scaling_filters(
+            1080,
+            1350,
+            ScalingMode::Stretch,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            stretch,
+            vec!["scale=w=1080:h=1350:flags=fast_bilinear"]
+        );
+    }
+
+    #[test]
+    fn test_optical_effects_filters_in_color_grading_profile() {
+        let profile = ColorGradingProfile {
+            sharpen: 60.0,
+            clarity: -40.0,
+            particles: 50.0,
+            fade: 30.0,
+            vignette: 45.0,
+            ..Default::default()
+        };
+        let filters = build_color_grading_profile_filters(&profile);
+        assert!(filters.iter().any(|f| f.starts_with("unsharp=luma_msize_x=3:")));
+        assert!(filters.iter().any(|f| f.starts_with("unsharp=luma_msize_x=5:luma_msize_y=5:luma_amount=-")));
+        assert!(filters.iter().any(|f| f.starts_with("noise=alls=")));
+        assert!(filters.iter().any(|f| f.starts_with("curves=master='0/")));
+        assert!(filters.iter().any(|f| f.starts_with("vignette=angle=")));
+
+        let cuda_filters = build_color_grading_cuda_filters(&profile);
+        assert!(cuda_filters.iter().any(|f| f.starts_with("bilateral_cuda=")));
+        let cpu_rem = build_color_grading_profile_cpu_filters(&profile, true);
+        assert!(!cpu_rem.iter().any(|f| f.contains("luma_amount=-")));
     }
 }

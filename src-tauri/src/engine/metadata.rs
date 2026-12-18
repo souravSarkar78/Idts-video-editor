@@ -25,6 +25,57 @@ struct FFprobeStream {
     bits_per_sample: Option<u16>,
     duration: Option<String>,
     tags: Option<serde_json::Value>,
+    side_data_list: Option<Vec<serde_json::Value>>,
+}
+
+/// Normalizes any displaymatrix/tag rotation angle (in degrees) to clockwise 0, 90, 180, or 270.
+pub fn normalize_rotation_degrees(deg: f64) -> i32 {
+    let rounded = deg.round() as i32;
+    let snapped = ((rounded % 360) + 360) % 360;
+    match snapped {
+        45..=134 => 90,
+        135..=224 => 180,
+        225..=314 => 270,
+        _ => 0,
+    }
+}
+
+/// Extracts stream rotation degrees from ffprobe `side_data_list` displaymatrix or `tags.rotate`.
+pub fn extract_stream_rotation(
+    side_data_list: Option<&[serde_json::Value]>,
+    rotate_tag: Option<&str>,
+) -> i32 {
+    if let Some(side_list) = side_data_list {
+        for sd in side_list {
+            if let Some(rot) = sd.get("rotation").and_then(|r| r.as_f64()) {
+                let norm = normalize_rotation_degrees(rot);
+                if norm != 0 {
+                    return norm;
+                }
+            }
+        }
+    }
+
+    if let Some(rot) = rotate_tag.and_then(|s| s.trim().parse::<f64>().ok()) {
+        return normalize_rotation_degrees(rot);
+    }
+
+    0
+}
+
+/// Computes `(effective_width, effective_height, is_vertical)` accounting for 90°/270° rotation tags.
+pub fn compute_effective_video_dimensions(
+    raw_width: u32,
+    raw_height: u32,
+    rotation_degrees: i32,
+) -> (u32, u32, bool) {
+    let norm = ((rotation_degrees % 360) + 360) % 360;
+    let (eff_w, eff_h) = if norm == 90 || norm == 270 {
+        (raw_height, raw_width)
+    } else {
+        (raw_width, raw_height)
+    };
+    (eff_w, eff_h, eff_h > eff_w)
 }
 
 /// Internal raw structure for deserializing ffprobe JSON format entries
@@ -235,8 +286,26 @@ pub fn probe_media_file(file_path: &str) -> Result<ClipMetadata, String> {
         // Find primary video stream
         let video_stream = streams.iter().find(|s| s.codec_type.as_deref() == Some("video"));
         if let Some(v) = video_stream {
-            metadata.width = v.width;
-            metadata.height = v.height;
+            let rotate_tag = v
+                .tags
+                .as_ref()
+                .and_then(|t| t.get("rotate"))
+                .and_then(|r| r.as_str());
+            let rot_deg = extract_stream_rotation(v.side_data_list.as_deref(), rotate_tag);
+            metadata.rotation_degrees = Some(rot_deg);
+
+            if let (Some(rw), Some(rh)) = (v.width, v.height) {
+                let (eff_w, eff_h, is_vertical) =
+                    compute_effective_video_dimensions(rw, rh, rot_deg);
+                metadata.width = Some(eff_w);
+                metadata.height = Some(eff_h);
+                metadata.effective_width = Some(eff_w);
+                metadata.effective_height = Some(eff_h);
+                metadata.is_vertical = Some(is_vertical);
+            } else {
+                metadata.width = v.width;
+                metadata.height = v.height;
+            }
             metadata.codec = v.codec_name.clone();
 
             // Extract framerate (try r_frame_rate first, then avg_frame_rate)
@@ -303,6 +372,70 @@ pub fn probe_media_file(file_path: &str) -> Result<ClipMetadata, String> {
     Ok(metadata)
 }
 
+/// Probes the primary video stream's display rotation (normalized clockwise degrees: 0, 90, 180, 270).
+/// Used so CUDA hardware decode (`-hwaccel_output_format cuda`) never bypasses container `rotate`/`displaymatrix`
+/// tags and exports rotated phone/action-cam clips upside down or sideways.
+pub fn probe_video_rotation_degrees(file_path: &str) -> i32 {
+    let path = Path::new(file_path);
+    if !path.exists() {
+        return 0;
+    }
+
+    let ffprobe_bin = match find_ffprobe_executable() {
+        Some(b) => b,
+        None => return 0,
+    };
+
+    let mut cmd = Command::new(&ffprobe_bin);
+    cmd.args([
+        "-v",
+        "quiet",
+        "-select_streams",
+        "v:0",
+        "-print_format",
+        "json",
+        "-show_entries",
+        "stream=tags:stream_side_data=rotation",
+        file_path,
+    ]);
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    let output = match cmd.output() {
+        Ok(o) if o.status.success() => o,
+        _ => return 0,
+    };
+
+    let json_val: serde_json::Value = match serde_json::from_slice(&output.stdout) {
+        Ok(v) => v,
+        Err(_) => return 0,
+    };
+
+    let stream = match json_val
+        .get("streams")
+        .and_then(|s| s.as_array())
+        .and_then(|arr| arr.first())
+    {
+        Some(s) => s,
+        None => return 0,
+    };
+
+    let side_slice = stream
+        .get("side_data_list")
+        .and_then(|s| s.as_array())
+        .map(|arr| arr.as_slice());
+    let rot_tag = stream
+        .get("tags")
+        .and_then(|t| t.get("rotate"))
+        .and_then(|r| r.as_str());
+
+    extract_stream_rotation(side_slice, rot_tag)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,5 +481,28 @@ mod tests {
         );
         assert_eq!(aac_meta.is_float_audio, Some(false));
         assert_eq!(aac_meta.audio_codec.as_deref(), Some("aac"));
+    }
+
+    #[test]
+    fn test_effective_vertical_dimensions_with_rotation() {
+        let side_data = vec![serde_json::json!({ "rotation": -90 })];
+        let rot = extract_stream_rotation(Some(&side_data), None);
+        assert_eq!(rot, 270);
+        let (eff_w, eff_h, is_vertical) = compute_effective_video_dimensions(1920, 1080, rot);
+        assert_eq!((eff_w, eff_h, is_vertical), (1080, 1920, true));
+
+        // Explicit rotate=90 tag swaps dimensions into vertical
+        let rot_tag = extract_stream_rotation(None, Some("90"));
+        assert_eq!(rot_tag, 90);
+        assert_eq!(
+            compute_effective_video_dimensions(3840, 2160, rot_tag),
+            (2160, 3840, true)
+        );
+
+        // 180-degree inverted clip remains landscape
+        assert_eq!(
+            compute_effective_video_dimensions(1920, 1080, 180),
+            (1920, 1080, false)
+        );
     }
 }

@@ -9,10 +9,24 @@ export type MediaType = 'video' | 'audio' | 'image' | 'adjustment' | 'adjustment
 
 export type SyncMode = 'filename' | 'audio' | 'waveform' | 'metadata';
 
+export type ResolutionPreset =
+  | 'landscape_16_9'
+  | 'vertical_9_16'
+  | 'portrait_4_5'
+  | 'square_1_1'
+  | 'ultrawide_21_9'
+  | 'custom';
+
+export type ScalingMode = 'fit_letterbox' | 'fill_crop' | 'stretch';
+
 export interface ClipMetadata {
   durationSeconds: number;
   width?: number;
   height?: number;
+  effectiveWidth?: number;
+  effectiveHeight?: number;
+  isVertical?: boolean;
+  rotationDegrees?: number;
   framerate?: number;
   sampleRate?: number;
   channels?: number;
@@ -134,6 +148,10 @@ export interface Clip {
   positionY?: number;
   rotation?: number;
   opacity?: number;
+  videoFadeInSeconds?: number;
+  videoFadeOutSeconds?: number;
+  videoFadeInCurve?: 'linear' | 's_curve' | 'logarithmic' | 'exponential' | string;
+  videoFadeOutCurve?: 'linear' | 's_curve' | 'logarithmic' | 'exponential' | string;
   keyframeTracks?: KeyframeTrack[];
   speedProfile?: SpeedProfile;
   lensEffects?: LensEffects;
@@ -211,6 +229,10 @@ export interface AudioProcessingSettings {
   compressorRatio?: number;
   ceilingDb?: number;
   denoiseUseFloat32?: boolean;
+  fadeInSeconds?: number;
+  fadeOutSeconds?: number;
+  fadeInCurve?: 'linear' | 's_curve' | 'logarithmic' | 'exponential' | string;
+  fadeOutCurve?: 'linear' | 's_curve' | 'logarithmic' | 'exponential' | string;
 }
 
 export interface DuckingConfig {
@@ -556,6 +578,10 @@ export interface MediaAsset {
   thumbnailUrl?: string;
   width?: number;
   height?: number;
+  effectiveWidth?: number;
+  effectiveHeight?: number;
+  isVertical?: boolean;
+  rotationDegrees?: number;
   framerate?: number;
   sampleRate?: number;
   channels?: number;
@@ -579,8 +605,11 @@ export interface TimelineProject {
   name: string;
   fps: number; // e.g. 24, 25, 29.97, 30, 60
   sampleRate: number; // e.g. 44100, 48000
-  width: number; // e.g. 1920, 3840
-  height: number; // e.g. 1080, 2160
+  width: number; // e.g. 1920, 3840, 1080
+  height: number; // e.g. 1080, 2160, 1920
+  preset?: ResolutionPreset;
+  aspectRatioLocked?: boolean;
+  scalingMode?: ScalingMode;
   durationMs: number;
   tracks: MediaTrack[];
   textTracks?: TextTrack[];
@@ -591,6 +620,7 @@ export interface TimelineProject {
   masterGrading?: ColorGradingProfile;
 }
 
+export type SequenceConfig = TimelineProject;
 // Alias for backwards compatibility with earlier frontend draft
 export type ProjectSettings = TimelineProject;
 
@@ -686,6 +716,7 @@ export interface ExportConfig {
   outputPath: string;
   width?: number;
   height?: number;
+  scalingMode?: ScalingMode;
   fps?: number;
   codec?: string; // e.g. 'h264_nvenc' | 'h264_qsv' | 'h264_amf' | 'libx264'
   appliedLutPath?: string;
@@ -710,6 +741,9 @@ export interface ProjectMetadata {
   fps: number;
   width: number;
   height: number;
+  preset?: ResolutionPreset;
+  aspectRatioLocked?: boolean;
+  scalingMode?: ScalingMode;
   durationMs: number;
 }
 

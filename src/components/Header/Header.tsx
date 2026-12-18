@@ -410,6 +410,25 @@ export const Header: React.FC = () => {
                         type="button"
                         onClick={() => {
                           setIsFileMenuOpen(false);
+                          openSettingsModal('video');
+                        }}
+                        className="w-full flex items-center justify-between px-3.5 py-1.5 hover:bg-[#1C202B] text-[#F0F3F8] hover:text-[#38BDF8] transition-colors cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2">
+                          <Settings size={14} className="text-[#8A92A6]" />
+                          <span>Project Settings (Video / Canvas)...</span>
+                        </div>
+                        <span className="text-[10px] font-mono text-[#64748B]">
+                          {project.width || 1920}×{project.height || 1080}
+                        </span>
+                      </button>
+
+                      <div className="h-[1px] bg-[#222630] my-1" />
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsFileMenuOpen(false);
                           setExportModalOpen(true);
                         }}
                         className="w-full flex items-center justify-between px-3.5 py-1.5 hover:bg-[#1C202B] text-[#38BDF8] transition-colors cursor-pointer"
@@ -799,8 +818,17 @@ export const Header: React.FC = () => {
 
           <button
             type="button"
-            onClick={openSettingsModal}
-            className="flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-[#8E9CAE] hover:text-white hover:bg-[#1E232E] transition-colors"
+            onClick={() => openSettingsModal('video')}
+            className="flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono text-[#38BDF8] bg-[#38BDF8]/10 hover:bg-[#38BDF8]/20 border border-[#38BDF8]/30 transition-colors cursor-pointer"
+            title="Project Canvas Resolution & Aspect Ratio Settings"
+          >
+            <span>{project.width || 1920}×{project.height || 1080}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openSettingsModal()}
+            className="flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-[#8E9CAE] hover:text-white hover:bg-[#1E232E] transition-colors cursor-pointer"
             title="Settings & Shortcuts"
           >
             <Settings size={12} />

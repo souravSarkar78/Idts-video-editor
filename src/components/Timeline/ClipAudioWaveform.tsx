@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { useTimelineStore } from '../../store/timelineStore';
 import { VolumeKeyframePoint, WaveformStatus } from '../../types/ipc';
 import { dbToLinearGain, subscribeRuntimeFloatDetection } from '../../utils/audioFloatUtils';
+import { evalAudioFadeGain } from '../../utils/audioMastering';
 
 interface ClipAudioWaveformProps {
   filePath: string;
@@ -27,6 +28,11 @@ interface ClipAudioWaveformProps {
   highPassHz?: number;
   dynamicsEnabled?: boolean;
   ceilingDb?: number;
+  fadeInSeconds?: number;
+  fadeOutSeconds?: number;
+  fadeInCurve?: string;
+  fadeOutCurve?: string;
+  cursorMode?: 'move' | 'select';
 }
 
 export const ClipAudioWaveform: React.FC<ClipAudioWaveformProps> = React.memo(({
@@ -53,6 +59,11 @@ export const ClipAudioWaveform: React.FC<ClipAudioWaveformProps> = React.memo(({
   highPassHz = 80,
   dynamicsEnabled = false,
   ceilingDb = -1.0,
+  fadeInSeconds = 0,
+  fadeOutSeconds = 0,
+  fadeInCurve = 'linear',
+  fadeOutCurve = 'linear',
+  cursorMode = 'move',
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rawPeaks = useTimelineStore((state) => state.waveformData[filePath]);
@@ -221,6 +232,15 @@ export const ClipAudioWaveform: React.FC<ClipAudioWaveformProps> = React.memo(({
 
     const gainLinear = dbToLinearGain(volumeDb);
     const limitLinear = dynamicsEnabled ? dbToLinearGain(ceilingDb) : 1.0;
+    const safeDur = Math.max(0.05, durationSeconds);
+    let effFadeIn = Math.max(0, fadeInSeconds || 0);
+    let effFadeOut = Math.max(0, fadeOutSeconds || 0);
+    if (effFadeIn + effFadeOut > safeDur && effFadeIn + effFadeOut > 0) {
+      const ratio = safeDur / (effFadeIn + effFadeOut);
+      effFadeIn *= ratio;
+      effFadeOut *= ratio;
+    }
+    const hasFades = effFadeIn > 0.005 || effFadeOut > 0.005;
     const hasOverZeroRaw = peaks.some((p) => p > 1.001);
     const showHeadroomBand = Boolean(
       isFloatSource || hasOverZeroRaw || dynamicsEnabled || volumeDb > 0.05
@@ -302,7 +322,22 @@ export const ClipAudioWaveform: React.FC<ClipAudioWaveformProps> = React.memo(({
         const noise = getMicroNoise(x, 57);
         const spikeFactor = 0.85 + 0.15 * noise;
 
-        const scaledLinear = envelope * gainLinear;
+        let fadeMult = 1.0;
+        if (hasFades) {
+          const clipRelSec = Math.max(0, (canvasLeftPx + x) / Math.max(1, pxPerSec));
+          if (effFadeIn > 0.005 && clipRelSec < effFadeIn) {
+            fadeMult *= evalAudioFadeGain(clipRelSec / effFadeIn, fadeInCurve);
+          }
+          if (effFadeOut > 0.005 && clipRelSec > safeDur - effFadeOut) {
+            fadeMult *= evalAudioFadeGain((safeDur - clipRelSec) / effFadeOut, fadeOutCurve);
+          }
+        }
+
+        const hpVisualFactor = highPassEnabled
+          ? Math.max(0.66, 1.0 - Math.min(1, Math.max(0.06, (highPassHz - 20) / 480)) * 0.34)
+          : 1.0;
+
+        const scaledLinear = envelope * gainLinear * hpVisualFactor * fadeMult;
         const effectiveLinear = dynamicsEnabled ? Math.min(scaledLinear, limitLinear) : scaledLinear;
 
         if (collectOverlays) {
@@ -391,7 +426,7 @@ export const ClipAudioWaveform: React.FC<ClipAudioWaveformProps> = React.memo(({
     }
 
     ctx.restore();
-  }, [peaks, runtimeRev, waveformStatus, volumeDb, widthPx, heightPx, color, strokeColor, baselineColor, inPointSeconds, durationSeconds, totalDurationSeconds, noiseReductionEnabled, reductionIntensityDb, sensitivity, visibleTimeRange, clipStartSec, isFloatSource, highPassEnabled, highPassHz, dynamicsEnabled, ceilingDb]);
+  }, [peaks, runtimeRev, waveformStatus, volumeDb, widthPx, heightPx, color, strokeColor, baselineColor, inPointSeconds, durationSeconds, totalDurationSeconds, noiseReductionEnabled, reductionIntensityDb, sensitivity, visibleTimeRange, clipStartSec, isFloatSource, highPassEnabled, highPassHz, dynamicsEnabled, ceilingDb, fadeInSeconds, fadeOutSeconds, fadeInCurve, fadeOutCurve]);
 
   // Volume Rubber-Banding Coordinate Helpers
   // Map dB (-60 to +12) to Y pixel coordinate: +12dB is at 4px, 0dB is ~middle-high, -60dB is at (heightPx - 4px)
@@ -519,6 +554,57 @@ export const ClipAudioWaveform: React.FC<ClipAudioWaveformProps> = React.memo(({
     fillD = `${pathD} L ${widthPx} ${heightPx} L 0 ${heightPx} Z`;
   }
 
+  // Build Fade In & Fade Out SVG Envelope Curves + Dark Shaded Wedges
+  const safeDurForOverlay = Math.max(0.05, durationSeconds);
+  let clampedFadeInSec = Math.max(0, fadeInSeconds || 0);
+  let clampedFadeOutSec = Math.max(0, fadeOutSeconds || 0);
+  if (clampedFadeInSec + clampedFadeOutSec > safeDurForOverlay && clampedFadeInSec + clampedFadeOutSec > 0) {
+    const ratio = safeDurForOverlay / (clampedFadeInSec + clampedFadeOutSec);
+    clampedFadeInSec *= ratio;
+    clampedFadeOutSec *= ratio;
+  }
+
+  let fadeInLineD = '';
+  let fadeInWedgeD = '';
+  const fadeInPx = (clampedFadeInSec / safeDurForOverlay) * widthPx;
+  if (fadeInPx > 1.5) {
+    const steps = fadeInCurve === 'linear' ? 1 : 20;
+    const pts: Array<{ x: number; y: number }> = [];
+    for (let i = 0; i <= steps; i++) {
+      const u = i / steps;
+      const gx = u * fadeInPx;
+      const gy = heightPx * (1 - evalAudioFadeGain(u, fadeInCurve));
+      pts.push({ x: gx, y: gy });
+    }
+    fadeInLineD = pts.map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
+    fadeInWedgeD = `M 0 0 L ${fadeInPx.toFixed(1)} 0 ${pts
+      .slice()
+      .reverse()
+      .map((p) => `L ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+      .join(' ')} Z`;
+  }
+
+  let fadeOutLineD = '';
+  let fadeOutWedgeD = '';
+  const fadeOutPx = (clampedFadeOutSec / safeDurForOverlay) * widthPx;
+  if (fadeOutPx > 1.5) {
+    const xStart = Math.max(0, widthPx - fadeOutPx);
+    const steps = fadeOutCurve === 'linear' ? 1 : 20;
+    const pts: Array<{ x: number; y: number }> = [];
+    for (let i = 0; i <= steps; i++) {
+      const s = i / steps;
+      const gx = xStart + s * fadeOutPx;
+      const gy = heightPx * (1 - evalAudioFadeGain(1 - s, fadeOutCurve));
+      pts.push({ x: gx, y: gy });
+    }
+    fadeOutLineD = pts.map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
+    fadeOutWedgeD = `M ${xStart.toFixed(1)} 0 L ${widthPx.toFixed(1)} 0 ${pts
+      .slice()
+      .reverse()
+      .map((p) => `L ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+      .join(' ')} Z`;
+  }
+
   return (
     <div className="absolute inset-0 w-full h-full select-none">
       {/* Audio Waveform Canvas */}
@@ -550,10 +636,42 @@ export const ClipAudioWaveform: React.FC<ClipAudioWaveformProps> = React.memo(({
           width={widthPx}
           height={heightPx}
           onDoubleClick={handleEnvelopeDoubleClick}
-          className="absolute inset-0 w-full h-full z-20 overflow-visible cursor-crosshair group/envelope"
+          className={`absolute inset-0 w-full h-full z-20 overflow-visible group/envelope ${
+            cursorMode === 'select' ? 'cursor-crosshair' : ''
+          }`}
         >
           {/* Subtle translucent fill below envelope line */}
           <path d={fillD} fill="rgba(16, 185, 129, 0.08)" pointerEvents="none" />
+
+          {/* Fade In Shaded Wedge & Curve Line */}
+          {fadeInWedgeD && (
+            <path d={fadeInWedgeD} fill="rgba(7, 9, 14, 0.56)" pointerEvents="none" />
+          )}
+          {fadeInLineD && (
+            <path
+              d={fadeInLineD}
+              fill="none"
+              stroke="#F59E0B"
+              strokeWidth={1.75}
+              strokeLinecap="round"
+              pointerEvents="none"
+            />
+          )}
+
+          {/* Fade Out Shaded Wedge & Curve Line */}
+          {fadeOutWedgeD && (
+            <path d={fadeOutWedgeD} fill="rgba(7, 9, 14, 0.56)" pointerEvents="none" />
+          )}
+          {fadeOutLineD && (
+            <path
+              d={fadeOutLineD}
+              fill="none"
+              stroke="#F59E0B"
+              strokeWidth={1.75}
+              strokeLinecap="round"
+              pointerEvents="none"
+            />
+          )}
 
           {/* Envelope Rubber-Band Line */}
           <path

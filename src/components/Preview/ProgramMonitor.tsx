@@ -23,9 +23,21 @@ import { RotateCw, Activity, Shield, Grid3X3 } from '@/components/Icons';
 import { useShallow } from 'zustand/react/shallow';
 import { useTimelineStore, isTauri, getInterpolatedClipTransform, calculateTotalProjectDuration, ActiveVideoLayer } from '../../store/timelineStore';
 import { formatTimecode } from '../../utils/timecode';
+import { formatAspectRatioLabel } from '../../utils/resolutionPresets';
 import { Clip, ColorGradingProfile, StabilizationDebugMode } from '../../types/ipc';
 import { getActiveAudioClock } from '../Audio/TimelineAudioPlayer';
-import { getInterpolatedVolumeDb, getSharedAudioContext } from '../../utils/audioMastering';
+import {
+  getCachedAudioBuffer,
+  getInterpolatedVolumeDb,
+  getSharedAudioContext,
+  getTrackDspClock,
+  isTrackBufferActive,
+  loadAudioBuffer,
+  startTrackBufferPlayback,
+  stopTrackBufferPlayback,
+  unlockAudioContext,
+  updateTrackDspParameters,
+} from '../../utils/audioMastering';
 import { VideoScopes } from './VideoScopes';
 import { compileShaderRecipeToCssFilter } from '../../utils/filterRecipe';
 import { convertFileSrc } from '@tauri-apps/api/core';
@@ -286,6 +298,7 @@ export const ProgramMonitor: React.FC = () => {
   );
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const monitorRootRef = useRef<HTMLDivElement>(null);
   const stageContainerRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -294,6 +307,8 @@ export const ProgramMonitor: React.FC = () => {
   const denoisedAudioPlayerRef = useRef<HTMLAudioElement>(null);
   const underlayVideosRef = useRef<{ [trackId: string]: HTMLVideoElement | null }>({});
   const realTimeStabilizerRef = useRef<RealTimeMotionStabilizer>(new RealTimeMotionStabilizer());
+  const [isPreviewFullscreen, setIsPreviewFullscreen] = useState<boolean>(false);
+  const wasOsFullscreenRef = useRef<boolean>(false);
   const [stageDimensions, setStageDimensions] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const [videoNaturalDimensions, setVideoNaturalDimensions] = useState<{ [clipId: string]: { width: number; height: number } }>({});
   const [isWipeDragging, setIsWipeDragging] = useState<boolean>(false);
@@ -307,12 +322,87 @@ export const ProgramMonitor: React.FC = () => {
   const [isIncomingVideoLoaded, setIsIncomingVideoLoaded] = useState<boolean>(false);
   const [vuLeft, setVuLeft] = useState(42);
   const [vuRight, setVuRight] = useState(45);
-  const [aspectRatio, setAspectRatio] = useState<'Original' | '16:9' | '9:16' | '1:1'>('16:9');
+  const [aspectRatio, setAspectRatio] = useState<'Original' | '16:9' | '9:16' | '1:1'>('Original');
+  const previewFitClass =
+    project.scalingMode === 'fill_crop'
+      ? 'object-cover'
+      : project.scalingMode === 'stretch'
+      ? 'object-fill'
+      : 'object-contain';
+
+  useEffect(() => {
+    setAspectRatio('Original');
+  }, [project.width, project.height]);
   const [gpuInfo, setGpuInfo] = useState<string | null>(null);
   const lastPlayheadRef = useRef<number>(playhead);
   const isSeekingRef = useRef<{ player1: boolean; player2: boolean }>({ player1: false, player2: false });
   const pendingSeekRef = useRef<{ player1: number | null; player2: number | null }>({ player1: null, player2: null });
   const isPlayPendingRef = useRef<{ player1: boolean; player2: boolean }>({ player1: false, player2: false });
+
+  const exitPreviewFullscreen = useCallback(async () => {
+    setIsPreviewFullscreen(false);
+    if (document.fullscreenElement) {
+      try {
+        await document.exitFullscreen();
+      } catch {}
+    }
+    if (isTauri && !wasOsFullscreenRef.current) {
+      try {
+        const { getCurrentWindow } = await import('@tauri-apps/api/window');
+        await getCurrentWindow().setFullscreen(false);
+      } catch {}
+    }
+  }, []);
+
+  const togglePreviewFullscreen = useCallback(async () => {
+    if (isPreviewFullscreen) {
+      await exitPreviewFullscreen();
+      return;
+    }
+
+    if (isTauri) {
+      try {
+        const { getCurrentWindow } = await import('@tauri-apps/api/window');
+        const win = getCurrentWindow();
+        const isAlreadyFull = await win.isFullscreen();
+        wasOsFullscreenRef.current = isAlreadyFull;
+        if (!isAlreadyFull) {
+          await win.setFullscreen(true);
+        }
+      } catch {}
+    } else {
+      const target = monitorRootRef.current || document.documentElement;
+      if (target?.requestFullscreen && !document.fullscreenElement) {
+        try {
+          await target.requestFullscreen();
+        } catch {}
+      }
+    }
+    setIsPreviewFullscreen(true);
+  }, [isPreviewFullscreen, exitPreviewFullscreen]);
+
+  // Exit Preview Fullscreen cleanly on Escape (or browser fullscreen exit)
+  useEffect(() => {
+    if (!isPreviewFullscreen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        exitPreviewFullscreen();
+      }
+    };
+    const onFsChange = () => {
+      if (!isTauri && !document.fullscreenElement) {
+        setIsPreviewFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('fullscreenchange', onFsChange);
+    };
+  }, [isPreviewFullscreen, exitPreviewFullscreen]);
 
   // Compute exact pixel dimensions of the stage container to strictly preserve project aspect ratio without stretching
   useEffect(() => {
@@ -322,8 +412,8 @@ export const ProgramMonitor: React.FC = () => {
     const updateSize = () => {
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
-      const padX = 32; // p-4 padding
-      const padY = 32;
+      const padX = isPreviewFullscreen ? 8 : 32; // p-1 in fullscreen, p-4 normal
+      const padY = isPreviewFullscreen ? 8 : 32;
       const availableW = Math.max(100, rect.width - padX);
       const availableH = Math.max(100, rect.height - padY);
 
@@ -352,7 +442,7 @@ export const ProgramMonitor: React.FC = () => {
       ro.disconnect();
       window.removeEventListener('resize', updateSize);
     };
-  }, [aspectRatio, project.width, project.height]);
+  }, [aspectRatio, project.width, project.height, isPreviewFullscreen]);
 
   // Throttled safe seeker to prevent hardware decoder starvation or browser AbortErrors during scrubbing
   const safeSeek = useCallback((player: 'player1' | 'player2', video: HTMLVideoElement | null, targetTime: number) => {
@@ -464,7 +554,13 @@ export const ProgramMonitor: React.FC = () => {
   // Compute the active video clips and stacked layers covering the playhead
   const activeLayer = getActiveVideoClip();
   const activeVideoLayers = getActiveVideoLayers();
-  const totalSeconds = (project.durationMs || 120000) / 1000;
+  const dynamicTimelineSeconds = calculateTotalProjectDuration(tracks);
+  const totalSeconds =
+    dynamicTimelineSeconds > 0
+      ? dynamicTimelineSeconds
+      : tracks.some((t) => (t.clips || []).length > 0)
+        ? (project.durationMs || 0) / 1000
+        : 0;
 
   const allVideoTracks = (tracks || []).filter(
     (t) =>
@@ -1040,6 +1136,9 @@ export const ProgramMonitor: React.FC = () => {
     }
 
     const brilliance = profile?.brilliance ?? 0;
+    const clarity = profile?.clarity ?? 0;
+    const claritySoftBlurPx = clarity < -0.5 ? Math.min(2.2, (Math.abs(clarity) / 100) * 1.8) : 0;
+    const clarityBrightnessBoost = clarity < -0.5 ? (Math.abs(clarity) / 100) * 0.04 : 0;
 
     let brightnessVal = Math.max(
       0.01,
@@ -1051,18 +1150,26 @@ export const ProgramMonitor: React.FC = () => {
           blacks * 0.3 +
           shadows * 0.3 +
           brilliance * 0.25 +
+          clarityBrightnessBoost +
           liftLuma +
           gainLuma +
           offsetLuma +
           curveBrightness)
     );
 
-    // 2. Contrast & Fade
+    // 2. Contrast, Clarity Micro-Contrast & Fade
     const baseContrast = profile?.contrast ?? legacyColor?.contrast ?? 1.0;
     const fade = (profile?.fade ?? 0) / 100;
+    const clarityContrastMult =
+      clarity > 0.5
+        ? 1 + (clarity / 100) * 0.25
+        : clarity < -0.5
+        ? Math.max(0.72, 1 - (Math.abs(clarity) / 100) * 0.22)
+        : 1.0;
     let contrastVal = Math.max(
       0.01,
       baseContrast *
+        clarityContrastMult *
         (1 +
           (whites - blacks) * 0.25 +
           (highlights - shadows) * 0.2 +
@@ -1197,8 +1304,58 @@ export const ProgramMonitor: React.FC = () => {
     if (splitFilter) tokens.push(splitFilter.trim());
     if (lutFilter) tokens.push(lutFilter.trim());
     if (hslFilter) tokens.push(hslFilter.trim());
+    if (claritySoftBlurPx > 0.02) tokens.push(`blur(${claritySoftBlurPx.toFixed(2)}px)`);
 
     return tokens.join(' ');
+  };
+
+  // Combines optical/finishing grading effects (Sharpen, Clarity, Particles, Fade, Vignette)
+  // across Clip -> Track -> Active Adjustment Layers -> Master for live preview filters/overlays.
+  const getCombinedOpticalEffects = (clip?: any) => {
+    const rawTarget = clip || activeLayer?.clip;
+    const targetClip = rawTarget ? getFreshClip(rawTarget) || rawTarget : null;
+    const clipTrack = targetClip
+      ? (tracks || []).find((t) => t.clips?.some((c) => c.id === targetClip.id)) || activeLayer?.track
+      : null;
+    const activeAdjustmentLayers = (tracks || [])
+      .flatMap((t) => t.clips || [])
+      .filter((c) => {
+        if (!c.isAdjustmentLayer && c.mediaType !== 'adjustment' && c.filePath !== 'adjustment_layer')
+          return false;
+        const start = c.startPositionSeconds ?? 0;
+        const dur = c.durationSeconds ?? 0;
+        return playhead >= start && playhead <= start + dur;
+      });
+
+    const profiles: Array<ColorGradingProfile | null | undefined> = [
+      targetClip?.colorGrading,
+      clipTrack?.trackGrading,
+      ...activeAdjustmentLayers.map((a) => a.colorGrading),
+      masterGrading,
+    ];
+
+    let sharpen = 0;
+    let clarity = 0;
+    let particles = 0;
+    let fade = 0;
+    let vignette = 0;
+
+    for (const p of profiles) {
+      if (!p) continue;
+      sharpen += p.sharpen ?? 0;
+      clarity += p.clarity ?? 0;
+      particles += p.particles ?? 0;
+      fade += p.fade ?? 0;
+      vignette += p.vignette ?? 0;
+    }
+
+    return {
+      sharpen: Math.max(0, Math.min(100, sharpen)),
+      clarity: Math.max(-100, Math.min(100, clarity)),
+      particles: Math.max(0, Math.min(100, particles)),
+      fade: Math.max(0, Math.min(100, fade)),
+      vignette: Math.max(0, Math.min(100, vignette)),
+    };
   };
 
   // Phase 7: Hierarchical Multi-Pass Color Grading Pipeline
@@ -1275,20 +1432,28 @@ export const ProgramMonitor: React.FC = () => {
     // 5. Master Pass
     const masterFilter = compileColorProfileToCssFilter(masterGrading);
 
-    // Lens Gaussian Blur
+    // Lens Gaussian Blur & Spatial Sharpen (from Sharpen / positive Clarity)
     let blurFilter = '';
     const blur = targetClip.lensEffects?.gaussianBlur ?? 0;
     if (blur > 0.05) {
       blurFilter = ` blur(${Math.min(25, blur * 0.5)}px)`;
     }
 
-    const combined = `${clipFilter} ${trackFilter} ${adjFilter} ${presetFilter} ${masterFilter} ${blurFilter}`.trim();
+    const optEffects = getCombinedOpticalEffects(targetClip);
+    const hasSharpenKernel = optEffects.sharpen > 0.5 || optEffects.clarity > 0.5;
+    const sharpenUrlFilter = hasSharpenKernel ? ' url(#program-sharpen-filter)' : '';
+
+    const combined = `${clipFilter} ${trackFilter} ${adjFilter} ${presetFilter} ${masterFilter} ${blurFilter}${sharpenUrlFilter}`.trim();
     return combined || undefined;
   };
 
-  // Sync audio volume, ducking, and mute levels
+  // Sync audio volume, ducking, mute levels, and live Web Audio DSP (HPF / EQ / Dynamics)
+  const PROGRAM_VIDEO_DSP_TRACK = '__program_video_audio__';
+  const lastProgramDspSeekRef = useRef<number>(-999);
+
   useEffect(() => {
     if (!currentActiveClip) {
+      stopTrackBufferPlayback(PROGRAM_VIDEO_DSP_TRACK);
       if (videoRef.current) {
         videoRef.current.muted = true;
         videoRef.current.volume = 0;
@@ -1328,11 +1493,69 @@ export const ProgramMonitor: React.FC = () => {
     const activeVid = activePlayer === 'player1' ? videoRef.current : incomingVideoRef.current;
     const standbyVid = activePlayer === 'player1' ? incomingVideoRef.current : videoRef.current;
 
-    const np = activeLayer?.clip?.audioProcessing?.noiseProfile;
+    const ap = clip?.audioProcessing;
+    const np = ap?.noiseProfile;
     const hasDenoised = Boolean(np?.noiseReductionEnabled && np?.denoisedAudioPath);
+    const dspSrcPath = (hasDenoised && np?.denoisedAudioPath) ? np.denoisedAudioPath : clip?.filePath || '';
+
+    const speed = clip?.speedProfile?.speedMultiplier ?? 1.0;
+    const isNormalSpeed = Math.abs(speed - 1.0) < 0.02;
+    const hasCustomDsp = Boolean(
+      clip &&
+      isNormalSpeed &&
+      (ap?.highPassEnabled ||
+        ap?.dynamicsEnabled ||
+        Math.abs(ap?.bassGain ?? clip.bassGain ?? 0) > 0.05 ||
+        Math.abs(ap?.midGain ?? clip.midGain ?? 0) > 0.05 ||
+        Math.abs(ap?.trebleGain ?? clip.trebleGain ?? 0) > 0.05 ||
+        Math.abs(ap?.pan ?? clip.pan ?? 0) > 0.05)
+    );
+
+    let usingDspBuffer = false;
+    if (hasCustomDsp && dspSrcPath) {
+      updateTrackDspParameters(PROGRAM_VIDEO_DSP_TRACK, {
+        volumeDb,
+        pan: ap?.pan ?? clip?.pan ?? 0,
+        bassGain: ap?.bassGain ?? clip?.bassGain ?? 0,
+        midGain: ap?.midGain ?? clip?.midGain ?? 0,
+        trebleGain: ap?.trebleGain ?? clip?.trebleGain ?? 0,
+        isMuted,
+        duckingDb,
+        noiseReductionEnabled: Boolean(np?.noiseReductionEnabled),
+        highPassEnabled: Boolean(ap?.highPassEnabled),
+        highPassHz: ap?.highPassHz,
+        dynamicsEnabled: Boolean(ap?.dynamicsEnabled),
+        compressorRatio: ap?.compressorRatio,
+        ceilingDb: ap?.ceilingDb,
+      });
+
+      const cachedBuf = getCachedAudioBuffer(dspSrcPath);
+      if (!cachedBuf) {
+        loadAudioBuffer(dspSrcPath);
+      } else if (isPlaying && !isScrubbing && !isMuted && clip) {
+        unlockAudioContext();
+        const inPoint = clip.inPointSeconds ?? 0;
+        const targetOffset = Math.max(0, playhead - clipStart + inPoint);
+        const dspClock = getTrackDspClock(PROGRAM_VIDEO_DSP_TRACK);
+        const isDriftOrSeek =
+          dspClock === null ||
+          Math.abs(dspClock - targetOffset) > 0.16 ||
+          Math.abs(targetOffset - lastProgramDspSeekRef.current) > 0.25;
+        lastProgramDspSeekRef.current = targetOffset;
+
+        if (!isTrackBufferActive(PROGRAM_VIDEO_DSP_TRACK, dspSrcPath) || isDriftOrSeek) {
+          startTrackBufferPlayback(PROGRAM_VIDEO_DSP_TRACK, cachedBuf, targetOffset, dspSrcPath);
+        }
+        usingDspBuffer = true;
+      } else {
+        stopTrackBufferPlayback(PROGRAM_VIDEO_DSP_TRACK);
+      }
+    } else {
+      stopTrackBufferPlayback(PROGRAM_VIDEO_DSP_TRACK);
+    }
 
     if (activeVid) {
-      if (hasDenoised) {
+      if (hasDenoised || usingDspBuffer) {
         activeVid.muted = true;
         activeVid.volume = 0;
       } else {
@@ -1346,7 +1569,7 @@ export const ProgramMonitor: React.FC = () => {
     }
 
     if (denoisedAudioPlayerRef.current) {
-      if (hasDenoised && np?.denoisedAudioPath) {
+      if (hasDenoised && !usingDspBuffer && np?.denoisedAudioPath) {
         const cleanSrc = getCleanMediaUrl(np.denoisedAudioPath);
         if (denoisedAudioPlayerRef.current.src !== cleanSrc) {
           denoisedAudioPlayerRef.current.src = cleanSrc;
@@ -1366,6 +1589,8 @@ export const ProgramMonitor: React.FC = () => {
     activeLayer?.track?.muted,
     activeLayer?.track?.isMuted,
     activeLayer?.track?.ducking,
+    isPlaying,
+    isScrubbing,
     playhead,
     tracks,
   ]);
@@ -1879,6 +2104,7 @@ export const ProgramMonitor: React.FC = () => {
 
     if (!isPlaying || isScrubbing) {
       realTimeStabilizerRef.current.reset();
+      stopTrackBufferPlayback(PROGRAM_VIDEO_DSP_TRACK);
       if (videoRef.current && !videoRef.current.paused) videoRef.current.pause();
       if (incomingVideoRef.current && !incomingVideoRef.current.paused) incomingVideoRef.current.pause();
       if (denoisedAudioPlayerRef.current && !denoisedAudioPlayerRef.current.paused) denoisedAudioPlayerRef.current.pause();
@@ -2132,6 +2358,7 @@ export const ProgramMonitor: React.FC = () => {
           // Clamp currentTime exactly to totalDuration
           state.setPlayhead(totalDuration);
           // Halt audio playback and video preview decoders cleanly
+          stopTrackBufferPlayback(PROGRAM_VIDEO_DSP_TRACK);
           if (videoRef.current && !videoRef.current.paused) videoRef.current.pause();
           if (incomingVideoRef.current && !incomingVideoRef.current.paused) incomingVideoRef.current.pause();
           if (denoisedAudioPlayerRef.current && !denoisedAudioPlayerRef.current.paused) denoisedAudioPlayerRef.current.pause();
@@ -2154,6 +2381,7 @@ export const ProgramMonitor: React.FC = () => {
         } else {
           state.setIsPlaying(false);
           state.setPlayhead(effectiveBoundary);
+          stopTrackBufferPlayback(PROGRAM_VIDEO_DSP_TRACK);
           if (videoRef.current && !videoRef.current.paused) videoRef.current.pause();
           if (incomingVideoRef.current && !incomingVideoRef.current.paused) incomingVideoRef.current.pause();
           if (denoisedAudioPlayerRef.current && !denoisedAudioPlayerRef.current.paused) denoisedAudioPlayerRef.current.pause();
@@ -2722,7 +2950,14 @@ export const ProgramMonitor: React.FC = () => {
   };
 
   return (
-    <div className="flex-1 flex flex-col overflow-hidden bg-[#0D0E11] border-r border-[#222630] select-none">
+    <div
+      ref={monitorRootRef}
+      className={
+        isPreviewFullscreen
+          ? 'fixed inset-0 z-[9999] flex flex-col overflow-hidden bg-[#060709] select-none'
+          : 'flex-1 flex flex-col overflow-hidden bg-[#0D0E11] border-r border-[#222630] select-none'
+      }
+    >
       {/* Top Header: Player / Program Monitor */}
       <div className="h-9 bg-[#14161B] border-b border-[#222630] px-3.5 flex items-center justify-between text-xs text-[#8A92A6]">
         <div className="flex items-center gap-2">
@@ -2925,7 +3160,12 @@ export const ProgramMonitor: React.FC = () => {
       </div>
 
       {/* Main Single Program Monitor Canvas Viewport */}
-      <div ref={viewportRef} className="flex-1 flex items-center justify-center relative bg-[#090A0D] overflow-hidden p-4">
+      <div
+        ref={viewportRef}
+        className={`flex-1 flex items-center justify-center relative bg-[#090A0D] overflow-hidden ${
+          isPreviewFullscreen ? 'p-1' : 'p-4'
+        }`}
+      >
         {/* Rendered Frame Stage with Aspect Ratio Container */}
         <div
           ref={stageContainerRef}
@@ -2949,8 +3189,92 @@ export const ProgramMonitor: React.FC = () => {
             width={project.width || 1920}
             height={project.height || 1080}
             style={{ filter: getInspectorFilterStyle() }}
-            className="w-full h-full object-contain block pointer-events-none"
+            className={`w-full h-full ${previewFitClass} block pointer-events-none`}
           />
+
+          {/* Live SVG Filters & Finishing Overlays (Sharpen, Positive Clarity, Fade Lift, Particles, Vignette) */}
+          {(() => {
+            const opt = getCombinedOpticalEffects();
+            const sharpK = Math.min(
+              1.6,
+              (opt.sharpen / 100) * 0.9 + (opt.clarity > 0 ? (opt.clarity / 100) * 0.55 : 0)
+            );
+            const centerWeight = (1 + 4 * sharpK).toFixed(3);
+            const edgeWeight = (-sharpK).toFixed(3);
+
+            return (
+              <>
+                <svg
+                  width="0"
+                  height="0"
+                  aria-hidden="true"
+                  className="absolute w-0 h-0 overflow-hidden pointer-events-none"
+                >
+                  <defs>
+                    <filter id="program-sharpen-filter" colorInterpolationFilters="sRGB">
+                      <feConvolveMatrix
+                        order="3"
+                        kernelMatrix={`0 ${edgeWeight} 0 ${edgeWeight} ${centerWeight} ${edgeWeight} 0 ${edgeWeight} 0`}
+                        preserveAlpha="true"
+                      />
+                    </filter>
+                    <filter id="program-particles-noise">
+                      <feTurbulence
+                        type="fractalNoise"
+                        baseFrequency="0.82"
+                        numOctaves="2"
+                        stitchTiles="stitch"
+                      />
+                      <feColorMatrix type="saturate" values="0" />
+                    </filter>
+                  </defs>
+                </svg>
+
+                {/* Lifted Shadow Fade Matte Veil */}
+                {opt.fade > 0.5 && (
+                  <div
+                    style={{
+                      backgroundColor: 'rgb(54, 58, 68)',
+                      mixBlendMode: 'screen',
+                      opacity: Math.min(0.45, (opt.fade / 100) * 0.42),
+                      zIndex: 17,
+                    }}
+                    className="absolute inset-0 pointer-events-none"
+                  />
+                )}
+
+                {/* Film Grain / Particles Texture */}
+                {opt.particles > 0.5 && (
+                  <div
+                    style={{
+                      filter: 'url(#program-particles-noise)',
+                      mixBlendMode: 'overlay',
+                      opacity: Math.min(0.68, (opt.particles / 100) * 0.62),
+                      zIndex: 18,
+                    }}
+                    className="absolute inset-0 pointer-events-none bg-[#808080]"
+                  />
+                )}
+
+                {/* Optical Edge Vignette */}
+                {opt.vignette > 0.5 && (
+                  <div
+                    style={{
+                      background: `radial-gradient(ellipse at center, rgba(0,0,0,0) ${Math.max(
+                        18,
+                        64 - opt.vignette * 0.38
+                      ).toFixed(1)}%, rgba(0,0,0,${Math.min(
+                        0.92,
+                        (opt.vignette / 100) * 0.92
+                      ).toFixed(3)}) 100%)`,
+                      zIndex: 19,
+                    }}
+                    className="absolute inset-0 pointer-events-none"
+                  />
+                )}
+              </>
+            );
+          })()}
 
           {/* Reference Alignment Grid & Center Reticle Overlay */}
           {isAlignmentGridActive && (
@@ -3033,7 +3357,7 @@ export const ProgramMonitor: React.FC = () => {
                   ...p1Style,
                   filter: p1Filter,
                 }}
-                className="absolute inset-0 w-full h-full object-contain"
+                className={`absolute inset-0 w-full h-full ${previewFitClass}`}
                 playsInline
                 muted={activePlayer !== 'player1' || Boolean(activeLayer?.track.muted || activeLayer?.track.isMuted)}
               />
@@ -3087,7 +3411,7 @@ export const ProgramMonitor: React.FC = () => {
                   ...p2Style,
                   filter: p2Filter,
                 }}
-                className="absolute inset-0 w-full h-full object-contain"
+                className={`absolute inset-0 w-full h-full ${previewFitClass}`}
                 playsInline
                 muted={activePlayer !== 'player2' || Boolean(activeLayer?.track.muted || activeLayer?.track.isMuted)}
               />
@@ -3142,7 +3466,7 @@ export const ProgramMonitor: React.FC = () => {
                   }
                 }}
                 style={layerStyle}
-                className="absolute inset-0 w-full h-full object-contain pointer-events-none"
+                className={`absolute inset-0 w-full h-full ${previewFitClass} pointer-events-none`}
                 playsInline
                 muted={Boolean(layer.track.muted || layer.track.isMuted)}
               />
@@ -3222,6 +3546,7 @@ export const ProgramMonitor: React.FC = () => {
               const clipNativeWidth =
                 naturalDim?.width ||
                 (activeSelectedVideoEl && activeSelectedVideoEl.videoWidth > 0 ? activeSelectedVideoEl.videoWidth : 0) ||
+                selectedClip?.metadata?.effectiveWidth ||
                 selectedClip?.metadata?.width ||
                 project.width ||
                 1920;
@@ -3229,6 +3554,7 @@ export const ProgramMonitor: React.FC = () => {
               const clipNativeHeight =
                 naturalDim?.height ||
                 (activeSelectedVideoEl && activeSelectedVideoEl.videoHeight > 0 ? activeSelectedVideoEl.videoHeight : 0) ||
+                selectedClip?.metadata?.effectiveHeight ||
                 selectedClip?.metadata?.height ||
                 project.height ||
                 1080;
@@ -3244,18 +3570,21 @@ export const ProgramMonitor: React.FC = () => {
               let boxLeftPct = 0;
               let boxTopPct = 0;
 
-              if (clipAspect < stageAspect - 0.005) {
-                // Video is narrower/taller than stage (e.g. 4:3 or 9:16 in 16:9 stage) -> Pillarboxed on left/right
-                boxWidthPct = (clipAspect / stageAspect) * 100;
-                boxHeightPct = 100;
-                boxLeftPct = (100 - boxWidthPct) / 2;
-                boxTopPct = 0;
-              } else if (clipAspect > stageAspect + 0.005) {
-                // Video is wider than stage (e.g. 21:9 in 16:9 stage) -> Letterboxed on top/bottom
-                boxWidthPct = 100;
-                boxHeightPct = (stageAspect / clipAspect) * 100;
-                boxLeftPct = 0;
-                boxTopPct = (100 - boxHeightPct) / 2;
+              const curScalingMode = project.scalingMode || 'fit_letterbox';
+              if (curScalingMode === 'fit_letterbox') {
+                if (clipAspect < stageAspect - 0.005) {
+                  // Video is narrower/taller than stage (e.g. 4:3 or 9:16 in 16:9 stage) -> Pillarboxed on left/right
+                  boxWidthPct = (clipAspect / stageAspect) * 100;
+                  boxHeightPct = 100;
+                  boxLeftPct = (100 - boxWidthPct) / 2;
+                  boxTopPct = 0;
+                } else if (clipAspect > stageAspect + 0.005) {
+                  // Video is wider than stage (e.g. 21:9 in 16:9 stage) -> Letterboxed on top/bottom
+                  boxWidthPct = 100;
+                  boxHeightPct = (stageAspect / clipAspect) * 100;
+                  boxLeftPct = 0;
+                  boxTopPct = (100 - boxHeightPct) / 2;
+                }
               }
 
               return (
@@ -3890,21 +4219,22 @@ export const ProgramMonitor: React.FC = () => {
               const next = ratios[(ratios.indexOf(aspectRatio) + 1) % ratios.length];
               setAspectRatio(next);
             }}
-            className="px-2 py-0.5 rounded bg-[#0D0E11] border border-[#222630] text-[10px] font-mono text-[#8A92A6] hover:text-[#F0F3F8] transition-colors"
-            title="Switch Aspect Ratio"
+            className="px-2 py-0.5 rounded bg-[#0D0E11] border border-[#222630] text-[10px] font-mono text-[#8A92A6] hover:text-[#F0F3F8] transition-colors cursor-pointer"
+            title="Switch Preview Aspect Ratio (Project vs Override)"
           >
-            {aspectRatio}
+            {aspectRatio === 'Original'
+              ? `${project.width || 1920}×${project.height || 1080} (${formatAspectRatioLabel(project.width || 1920, project.height || 1080)})`
+              : aspectRatio}
           </button>
           <button
-            onClick={() => {
-              if (document.fullscreenElement) {
-                document.exitFullscreen();
-              } else {
-                document.documentElement.requestFullscreen();
-              }
-            }}
-            title="Toggle Fullscreen"
-            className="p-1 rounded hover:bg-[#222630] text-[#8A92A6] hover:text-[#38BDF8] transition-colors"
+            type="button"
+            onClick={togglePreviewFullscreen}
+            title={isPreviewFullscreen ? 'Exit Preview Fullscreen (Esc)' : 'Preview Fullscreen'}
+            className={`p-1 rounded transition-colors cursor-pointer ${
+              isPreviewFullscreen
+                ? 'bg-sky-500/20 text-[#38BDF8] border border-sky-500/40'
+                : 'hover:bg-[#222630] text-[#8A92A6] hover:text-[#38BDF8]'
+            }`}
           >
             <Maximize size={14} />
           </button>

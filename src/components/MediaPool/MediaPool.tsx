@@ -71,6 +71,7 @@ export const MediaPool: React.FC = () => {
     addAssetsToTrack,
     tracks,
     generateClipProxy,
+    cancelClipProxy,
     deleteClipProxy,
     proxyProgress,
     proxyStatus,
@@ -108,6 +109,7 @@ export const MediaPool: React.FC = () => {
       addAssetsToTrack: state.addAssetsToTrack,
       tracks: state.tracks,
       generateClipProxy: state.generateClipProxy,
+      cancelClipProxy: state.cancelClipProxy,
       deleteClipProxy: state.deleteClipProxy,
       proxyProgress: state.proxyProgress,
       proxyStatus: state.proxyStatus,
@@ -877,17 +879,17 @@ export const MediaPool: React.FC = () => {
       )}
 
       {/* MAIN ASSET POOL AREA */}
-      <div className="flex-1 flex flex-col overflow-hidden bg-[#14161B]">
-        {/* Pool Toolbar Header: 2 Structured Rows */}
+      <div className="flex-1 min-w-0 flex flex-col overflow-hidden bg-[#14161B]">
+        {/* Pool Toolbar Header: 2 Structured Responsive Rows */}
         <div className="border-b border-[#222630] bg-[#121419] shrink-0">
           {/* Row 1: Primary Actions (Import, Folder, Proxies) & Search Bar */}
-          <div className="h-10 px-3 flex items-center justify-between gap-2 border-b border-[#222630]/60">
+          <div className="px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-1.5 border-b border-[#222630]/60">
             {/* Left: Sidebar Toggle, Import CTA Buttons & Proxies */}
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
               {!isSidebarOpen && (
                 <button
                   onClick={() => setIsSidebarOpen(true)}
-                  className="p-1.5 rounded bg-[#1A1D24] hover:bg-[#222630] border border-[#222630] text-[#8A92A6] hover:text-[#38BDF8] transition-colors"
+                  className="p-1.5 rounded bg-[#1A1D24] hover:bg-[#222630] border border-[#222630] text-[#8A92A6] hover:text-[#38BDF8] transition-colors shrink-0"
                   title="Show Bins & Folders"
                 >
                   <ChevronRight size={13} />
@@ -897,26 +899,26 @@ export const MediaPool: React.FC = () => {
               <button
                 onClick={handleNativeImportFiles}
                 disabled={isImporting}
-                className="flex items-center gap-1 px-2.5 py-1 bg-[#38BDF8] hover:bg-[#34f3ff] text-[#0D0E11] rounded text-[11px] font-bold transition-all shadow-[0_0_8px_rgba(56, 189, 248,0.3)] cursor-pointer"
+                className="flex items-center gap-1 px-2 py-1 bg-[#38BDF8] hover:bg-[#34f3ff] text-[#0D0E11] rounded text-[11px] font-bold transition-all shadow-[0_0_8px_rgba(56, 189, 248,0.3)] cursor-pointer shrink-0"
                 title="Import Media Files"
               >
-                <Plus size={13} strokeWidth={3} />
+                <Plus size={12} strokeWidth={3} />
                 <span>{isImporting ? 'Probing...' : 'Import'}</span>
               </button>
 
               <button
                 onClick={handleNativeImportFolder}
                 disabled={isImporting}
-                className="flex items-center gap-1 px-2 py-1 bg-[#1A1D24] hover:bg-[#222630] border border-[#222630] text-[#F0F3F8] rounded text-[11px] font-medium transition-colors cursor-pointer"
+                className="flex items-center gap-1 px-2 py-1 bg-[#1A1D24] hover:bg-[#222630] border border-[#222630] text-[#F0F3F8] rounded text-[11px] font-medium transition-colors cursor-pointer shrink-0"
                 title="Select folder to import and probe all clips"
               >
                 <Folder size={12} className="text-[#38BDF8]" />
-                <span className="hidden sm:inline">Folder</span>
+                <span>Folder</span>
               </button>
 
               {/* Optional Proxy Import Checkbox */}
               <label
-                className="flex items-center gap-1.5 px-2 py-1 rounded bg-[#181B22] border border-[#222630] text-[10px] text-[#8A92A6] hover:text-[#F0F3F8] cursor-pointer select-none whitespace-nowrap shrink-0 transition-colors"
+                className="flex items-center gap-1 px-2 py-1 rounded bg-[#181B22] border border-[#222630] text-[10px] text-[#8A92A6] hover:text-[#F0F3F8] cursor-pointer select-none whitespace-nowrap shrink-0 transition-colors"
                 title="When checked, imported video files will automatically transcode lightweight editing proxies in the background"
               >
                 <input
@@ -933,14 +935,14 @@ export const MediaPool: React.FC = () => {
             </div>
 
             {/* Right: Search Bar */}
-            <div className="relative flex-1 max-w-[160px] min-w-[70px]">
-              <Search size={11} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[#64748B]" />
+            <div className="relative flex-1 min-w-[96px] max-w-[180px]">
+              <Search size={11} className="absolute left-2 top-1/2 -translate-y-1/2 text-[#64748B]" />
               <input
                 type="text"
                 placeholder="Search..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-7 pr-5 py-1 text-[11px] bg-[#0D0E11] border border-[#222630] rounded text-[#F0F3F8] placeholder-[#64748B] focus:outline-none focus:border-[#38BDF8]/50"
+                className="w-full pl-6 pr-5 py-1 text-[11px] bg-[#0D0E11] border border-[#222630] rounded text-[#F0F3F8] placeholder-[#64748B] focus:outline-none focus:border-[#38BDF8]/50"
               />
               {searchQuery && (
                 <button
@@ -954,12 +956,12 @@ export const MediaPool: React.FC = () => {
           </div>
 
           {/* Row 2: Filter Pills & Multi-Select Batch Action Bar */}
-          <div className="h-8 px-3 flex items-center justify-between gap-2 bg-[#0F1116]">
+          <div className="px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-1.5 bg-[#0F1116]">
             {/* Filter Pills */}
-            <div className="flex items-center bg-[#0D0E11] p-0.5 rounded border border-[#222630] text-[10px]">
+            <div className="flex items-center bg-[#0D0E11] p-0.5 rounded border border-[#222630] text-[10px] shrink-0">
               <button
                 onClick={() => setFilterType('all')}
-                className={`px-2 py-0.5 rounded font-medium transition-colors ${
+                className={`px-1.5 py-0.5 rounded font-medium transition-colors cursor-pointer ${
                   filterType === 'all'
                     ? 'bg-[#222630] text-[#38BDF8] font-semibold'
                     : 'text-[#8A92A6] hover:text-[#F0F3F8]'
@@ -969,7 +971,7 @@ export const MediaPool: React.FC = () => {
               </button>
               <button
                 onClick={() => setFilterType('video')}
-                className={`px-2 py-0.5 rounded font-medium transition-colors ${
+                className={`px-1.5 py-0.5 rounded font-medium transition-colors cursor-pointer ${
                   filterType === 'video'
                     ? 'bg-[#222630] text-[#38BDF8] font-semibold'
                     : 'text-[#8A92A6] hover:text-[#F0F3F8]'
@@ -979,7 +981,7 @@ export const MediaPool: React.FC = () => {
               </button>
               <button
                 onClick={() => setFilterType('audio')}
-                className={`px-2 py-0.5 rounded font-medium transition-colors ${
+                className={`px-1.5 py-0.5 rounded font-medium transition-colors cursor-pointer ${
                   filterType === 'audio'
                     ? 'bg-[#222630] text-[#38BDF8] font-semibold'
                     : 'text-[#8A92A6] hover:text-[#F0F3F8]'
@@ -991,13 +993,13 @@ export const MediaPool: React.FC = () => {
 
             {/* Right: Batch Selection Actions or Active Bin Label */}
             {selectedMediaIds.size > 0 ? (
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center gap-1 shrink-0">
                 <button
                   onClick={() => {
                     const assetsToAdd = filteredAssets.filter((a) => selectedMediaIds.has(a.id));
                     if (assetsToAdd.length > 0) addAssetsToTrack(assetsToAdd.map((a) => a.id));
                   }}
-                  className="flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold rounded bg-[#38BDF8] hover:bg-[#34f3ff] text-[#0D0E11] transition-all shadow-[0_0_6px_rgba(56, 189, 248,0.3)] cursor-pointer"
+                  className="flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold rounded bg-[#38BDF8] hover:bg-[#34f3ff] text-[#0D0E11] transition-all shadow-[0_0_6px_rgba(56, 189, 248,0.3)] cursor-pointer whitespace-nowrap"
                   title={`Add ${selectedMediaIds.size} selected asset(s) to timeline`}
                 >
                   <Plus size={11} strokeWidth={3} />
@@ -1005,7 +1007,7 @@ export const MediaPool: React.FC = () => {
                 </button>
                 <button
                   onClick={() => initiateMediaDeletion(Array.from(selectedMediaIds))}
-                  className="flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold rounded bg-red-500/20 hover:bg-red-500/30 text-red-400 border border-red-500/40 transition-colors shadow-sm cursor-pointer"
+                  className="flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold rounded bg-red-500/20 hover:bg-red-500/30 text-red-400 border border-red-500/40 transition-colors shadow-sm cursor-pointer whitespace-nowrap"
                   title={`Delete ${selectedMediaIds.size} selected asset(s)`}
                 >
                   <Trash2 size={11} />
@@ -1013,7 +1015,7 @@ export const MediaPool: React.FC = () => {
                 </button>
               </div>
             ) : (
-              <span className="text-[10px] font-mono text-[#555E70] truncate">
+              <span className="text-[10px] font-mono text-[#555E70] truncate min-w-0">
                 {activeBinId === 'all' ? 'All Media' : bins.find((b) => b.id === activeBinId)?.name || 'Media'}
               </span>
             )}
@@ -1155,11 +1157,22 @@ export const MediaPool: React.FC = () => {
                           )}
                           {proxyStatus[asset.filePath] === 'transcoding' && (
                             <span
-                              className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold bg-[#38BDF8] text-[#0D0E11] shadow-md animate-pulse flex items-center gap-1"
+                              className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold bg-[#38BDF8] text-[#0D0E11] shadow-md flex items-center gap-1"
                               title="Transcoding proxy..."
                             >
                               <RefreshCw size={9} className="animate-spin" />
                               <span>PROX {Math.round(proxyProgress[asset.filePath] || 0)}%</span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  cancelClipProxy(asset.filePath);
+                                }}
+                                className="ml-0.5 p-0.5 rounded hover:bg-black/20 text-[#0D0E11] cursor-pointer"
+                                title="Cancel proxy generation"
+                              >
+                                <X size={9} />
+                              </button>
                             </span>
                           )}
                         </div>
@@ -1286,9 +1299,20 @@ export const MediaPool: React.FC = () => {
                             </span>
                           )}
                           {proxyStatus[asset.filePath] === 'transcoding' && (
-                            <span className="px-1.5 py-0.2 rounded text-[9px] font-mono font-bold bg-[#38BDF8]/25 text-[#38BDF8] border border-[#38BDF8]/40 animate-pulse flex items-center gap-1">
+                            <span className="px-1.5 py-0.2 rounded text-[9px] font-mono font-bold bg-[#38BDF8]/25 text-[#38BDF8] border border-[#38BDF8]/40 flex items-center gap-1">
                               <RefreshCw size={8} className="animate-spin" />
                               <span>PROX {Math.round(proxyProgress[asset.filePath] || 0)}%</span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  cancelClipProxy(asset.filePath);
+                                }}
+                                className="ml-0.5 hover:text-amber-300 cursor-pointer"
+                                title="Cancel proxy generation"
+                              >
+                                <X size={9} />
+                              </button>
                             </span>
                           )}
                         </div>
@@ -1400,7 +1424,18 @@ export const MediaPool: React.FC = () => {
 
           {assetContextMenu.asset.mediaType === 'video' && (
             <>
-              {assetContextMenu.asset.hasProxy ? (
+              {proxyStatus[assetContextMenu.asset.filePath] === 'transcoding' ? (
+                <button
+                  onClick={() => {
+                    cancelClipProxy(assetContextMenu.asset.filePath);
+                    setAssetContextMenu(null);
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-amber-500/15 text-amber-400 transition-colors cursor-pointer text-left"
+                >
+                  <X size={13} />
+                  <span>Cancel Proxy Generation</span>
+                </button>
+              ) : assetContextMenu.asset.hasProxy ? (
                 <button
                   onClick={() => {
                     deleteClipProxy(assetContextMenu.asset.filePath);

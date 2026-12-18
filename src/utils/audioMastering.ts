@@ -22,6 +22,7 @@ export interface AudioMasteringOptions {
 
 export interface TrackDspStrip {
   rumbleFilter: BiquadFilterNode;
+  rumbleFilter2: BiquadFilterNode;
   bassFilter: BiquadFilterNode;
   midFilter: BiquadFilterNode;
   trebleFilter: BiquadFilterNode;
@@ -30,6 +31,7 @@ export interface TrackDspStrip {
   compressorNode: DynamicsCompressorNode;
   limiterNode: DynamicsCompressorNode;
   activeSource: AudioBufferSourceNode | null;
+  activeSourcePath: string | null;
   startedAtCtxTime: number;
   startedAtOffset: number;
 }
@@ -62,31 +64,166 @@ export function unlockAudioContext(): void {
   } catch {}
 }
 
+export type AudioFadeCurve = 'linear' | 's_curve' | 'logarithmic' | 'exponential';
+
+export const AUDIO_FADE_CURVES: ReadonlyArray<{
+  id: AudioFadeCurve;
+  label: string;
+  shortLabel: string;
+  isLinear: boolean;
+  description: string;
+}> = [
+  {
+    id: 'linear',
+    label: 'Linear',
+    shortLabel: 'Linear',
+    isLinear: true,
+    description: 'Constant straight-line gain ramp',
+  },
+  {
+    id: 's_curve',
+    label: 'S-Curve (Smooth)',
+    shortLabel: 'S-Curve',
+    isLinear: false,
+    description: 'Smooth cosine ease-in & ease-out (non-linear)',
+  },
+  {
+    id: 'logarithmic',
+    label: 'Logarithmic (Fast)',
+    shortLabel: 'Log',
+    isLinear: false,
+    description: 'Equal-power quarter-sine swell / gentle late drop (non-linear)',
+  },
+  {
+    id: 'exponential',
+    label: 'Exponential (Slow)',
+    shortLabel: 'Exp',
+    isLinear: false,
+    description: 'Slow quiet tail with dramatic swell/drop (non-linear)',
+  },
+];
+
 /**
- * Computes interpolated volume (dB) at a given timeline offset for clips with volume keyframes.
+ * Evaluates normalized fade gain [0..1] for progress u in [0..1] (0 = silent, 1 = full level).
+ */
+export function evalAudioFadeGain(u: number, curve?: string): number {
+  const t = Math.max(0, Math.min(1, Number.isFinite(u) ? u : 0));
+  switch (curve) {
+    case 's_curve':
+    case 'ease_in_out':
+    case 'hsin':
+      return 0.5 * (1 - Math.cos(Math.PI * t));
+    case 'logarithmic':
+    case 'log':
+    case 'qsin':
+      return Math.sin((Math.PI / 2) * t);
+    case 'exponential':
+    case 'exp':
+      return (Math.pow(10, 2 * t) - 1) / 99;
+    case 'linear':
+    case 'tri':
+    default:
+      return t;
+  }
+}
+
+export function resolveClipFadeParams(
+  clip?: Pick<Clip, 'durationSeconds' | 'durationMs' | 'audioProcessing'> | null
+): {
+  fadeInSeconds: number;
+  fadeOutSeconds: number;
+  fadeInCurve: AudioFadeCurve;
+  fadeOutCurve: AudioFadeCurve;
+  durationSeconds: number;
+} {
+  const dur = Math.max(
+    0.05,
+    clip?.durationSeconds ?? (clip?.durationMs ? clip.durationMs / 1000 : 10)
+  );
+  let fadeIn = Math.max(0, clip?.audioProcessing?.fadeInSeconds ?? 0);
+  let fadeOut = Math.max(0, clip?.audioProcessing?.fadeOutSeconds ?? 0);
+  if (fadeIn + fadeOut > dur && fadeIn + fadeOut > 0) {
+    const ratio = dur / (fadeIn + fadeOut);
+    fadeIn *= ratio;
+    fadeOut *= ratio;
+  }
+  const normalizeCurve = (c?: string): AudioFadeCurve => {
+    if (c === 's_curve' || c === 'logarithmic' || c === 'exponential' || c === 'linear') {
+      return c;
+    }
+    return 'linear';
+  };
+  return {
+    fadeInSeconds: fadeIn,
+    fadeOutSeconds: fadeOut,
+    fadeInCurve: normalizeCurve(clip?.audioProcessing?.fadeInCurve),
+    fadeOutCurve: normalizeCurve(clip?.audioProcessing?.fadeOutCurve),
+    durationSeconds: dur,
+  };
+}
+
+/**
+ * Computes combined linear fade multiplier [0..1] at clip-relative time `offsetSec`.
+ */
+export function getClipFadeMultiplier(
+  clip?: Pick<Clip, 'durationSeconds' | 'durationMs' | 'audioProcessing'> | null,
+  offsetSec: number = 0
+): number {
+  if (!clip?.audioProcessing) return 1;
+  const { fadeInSeconds, fadeOutSeconds, fadeInCurve, fadeOutCurve, durationSeconds } =
+    resolveClipFadeParams(clip);
+  if (fadeInSeconds <= 0.001 && fadeOutSeconds <= 0.001) return 1;
+
+  const t = Math.max(0, Math.min(durationSeconds, offsetSec));
+  let mult = 1;
+  if (fadeInSeconds > 0.001 && t < fadeInSeconds) {
+    mult *= evalAudioFadeGain(t / fadeInSeconds, fadeInCurve);
+  }
+  if (fadeOutSeconds > 0.001 && t > durationSeconds - fadeOutSeconds) {
+    mult *= evalAudioFadeGain((durationSeconds - t) / fadeOutSeconds, fadeOutCurve);
+  }
+  return Math.max(0, Math.min(1, mult));
+}
+
+/**
+ * Computes interpolated volume (dB) at a given timeline offset for clips with volume keyframes and fades.
  */
 export function getInterpolatedVolumeDb(clip?: Clip | null, offsetSec: number = 0): number {
   if (!clip) return 0;
   const baseDb = clip.volumeDb ?? clip.audioProcessing?.gainDb ?? 0;
   const kfs = clip.volumeKeyframes || clip.audioProcessing?.volumeKeyframes;
-  if (!kfs || kfs.length === 0) return baseDb;
 
-  const sorted = [...kfs].sort((a, b) => a.time - b.time);
-  if (offsetSec <= sorted[0].time) return sorted[0].value;
-  if (offsetSec >= sorted[sorted.length - 1].time) return sorted[sorted.length - 1].value;
-
-  for (let i = 0; i < sorted.length - 1; i++) {
-    const kfA = sorted[i];
-    const kfB = sorted[i + 1];
-    if (offsetSec >= kfA.time && offsetSec <= kfB.time) {
-      const span = kfB.time - kfA.time;
-      if (span <= 0) return kfA.value;
-      const t = (offsetSec - kfA.time) / span;
-      return kfA.value + (kfB.value - kfA.value) * t;
+  let effectiveDb = baseDb;
+  if (kfs && kfs.length > 0) {
+    const sorted = [...kfs].sort((a, b) => a.time - b.time);
+    if (offsetSec <= sorted[0].time) {
+      effectiveDb = sorted[0].value;
+    } else if (offsetSec >= sorted[sorted.length - 1].time) {
+      effectiveDb = sorted[sorted.length - 1].value;
+    } else {
+      for (let i = 0; i < sorted.length - 1; i++) {
+        const kfA = sorted[i];
+        const kfB = sorted[i + 1];
+        if (offsetSec >= kfA.time && offsetSec <= kfB.time) {
+          const span = kfB.time - kfA.time;
+          if (span <= 0) {
+            effectiveDb = kfA.value;
+          } else {
+            const t = (offsetSec - kfA.time) / span;
+            effectiveDb = kfA.value + (kfB.value - kfA.value) * t;
+          }
+          break;
+        }
+      }
     }
   }
 
-  return baseDb;
+  const fadeMult = getClipFadeMultiplier(clip, offsetSec);
+  if (fadeMult <= 0.0005) return -60;
+  if (fadeMult < 0.9999) {
+    return Math.max(-60, effectiveDb + 20 * Math.log10(fadeMult));
+  }
+  return effectiveDb;
 }
 
 /**
@@ -122,8 +259,10 @@ export function purgeAudioBufferCache(filePath?: string): void {
  */
 export async function loadAudioBuffer(filePath: string): Promise<AudioBuffer | null> {
   if (!filePath) return null;
-  // If it's a video file, skip decodeAudioData to prevent buffering massive video frames into memory
-  if (/\.(mp4|mov|mkv|avi|m4v|webm)$/i.test(filePath)) {
+  const isVideoContainer = /\.(mp4|mov|mkv|avi|m4v|webm)$/i.test(filePath);
+  const hasTauri = typeof window !== 'undefined' && Boolean((window as any).__TAURI_INTERNALS__);
+  // In browser-only mode without Tauri backend, skip video container decodeAudioData
+  if (isVideoContainer && !hasTauri) {
     return null;
   }
   if (audioBufferCache.has(filePath)) {
@@ -137,21 +276,42 @@ export async function loadAudioBuffer(filePath: string): Promise<AudioBuffer | n
     const ctx = getSharedAudioContext();
     try {
       let arrayBuffer: ArrayBuffer | null = null;
+      let targetPath = filePath;
 
-      // 1. If in Tauri desktop, read raw file bytes directly via binary IPC Response
-      if (typeof window !== 'undefined' && (window as any).__TAURI_INTERNALS__) {
+      // 1. If in Tauri desktop, extract lightweight WAV for video containers or read audio bytes via binary IPC
+      if (hasTauri) {
         try {
           const { invoke } = await import('@tauri-apps/api/core');
-          const res = await invoke<ArrayBuffer | Uint8Array | number[]>('read_audio_file', { path: filePath });
-          if (res instanceof ArrayBuffer && res.byteLength > 0) {
-            arrayBuffer = res;
-          } else if (ArrayBuffer.isView(res) && res.byteLength > 0) {
-            arrayBuffer = res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength) as ArrayBuffer;
-          } else if (Array.isArray(res) && res.length > 0) {
-            arrayBuffer = new Uint8Array(res).buffer;
+          if (isVideoContainer) {
+            targetPath = await invoke<string>('extract_dsp_preview_audio', { path: filePath });
+          }
+
+          const readPathAsBuffer = async (p: string): Promise<ArrayBuffer | null> => {
+            const res = await invoke<ArrayBuffer | Uint8Array | number[]>('read_audio_file', { path: p });
+            if (res instanceof ArrayBuffer && res.byteLength > 0) {
+              return res;
+            } else if (ArrayBuffer.isView(res) && res.byteLength > 0) {
+              return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength) as ArrayBuffer;
+            } else if (Array.isArray(res) && res.length > 0) {
+              return new Uint8Array(res).buffer;
+            }
+            return null;
+          };
+
+          try {
+            arrayBuffer = await readPathAsBuffer(targetPath);
+          } catch (readErr) {
+            // If direct WAV exceeds memory cap (>512MB) or cannot be read directly, downsample via cached FFmpeg preview
+            if (!isVideoContainer) {
+              targetPath = await invoke<string>('extract_dsp_preview_audio', { path: filePath });
+              arrayBuffer = await readPathAsBuffer(targetPath);
+            } else {
+              throw readErr;
+            }
           }
         } catch (ipcErr) {
-          console.warn('Tauri read_audio_file fallback to fetch:', ipcErr);
+          console.warn('Tauri audio DSP buffer load fallback:', ipcErr);
+          if (isVideoContainer) return null;
         }
       }
 
@@ -227,11 +387,16 @@ export function getOrCreateTrackDsp(trackId: string): TrackDspStrip {
 
   const ctx = getSharedAudioContext();
 
-  // 0. Highpass Rumble Filter (Spectral Denoise Simulation)
+  // 0. Cascaded 4th-order (-24 dB/oct) High-Pass / Low-Cut Filter
   const rumbleFilter = ctx.createBiquadFilter();
   rumbleFilter.type = 'highpass';
-  rumbleFilter.frequency.value = 20;
-  rumbleFilter.Q.value = 0.7;
+  rumbleFilter.frequency.value = 10;
+  rumbleFilter.Q.value = 0.707;
+
+  const rumbleFilter2 = ctx.createBiquadFilter();
+  rumbleFilter2.type = 'highpass';
+  rumbleFilter2.frequency.value = 10;
+  rumbleFilter2.Q.value = 0.707;
 
   // 1. Bass Lowshelf Filter (100 Hz, ±15 dB)
   const bassFilter = ctx.createBiquadFilter();
@@ -275,8 +440,9 @@ export function getOrCreateTrackDsp(trackId: string): TrackDspStrip {
   limiterNode.attack.value = 0.001;
   limiterNode.release.value = 0.04;
 
-  // Connect chain: rumble -> bass -> mid -> treble -> panner -> gain -> compressor -> limiter -> destination
+  // Connect chain: hpf1 -> hpf2 -> bass -> mid -> treble -> panner -> gain -> compressor -> limiter -> destination
   rumbleFilter
+    .connect(rumbleFilter2)
     .connect(bassFilter)
     .connect(midFilter)
     .connect(trebleFilter)
@@ -288,6 +454,7 @@ export function getOrCreateTrackDsp(trackId: string): TrackDspStrip {
 
   const strip: TrackDspStrip = {
     rumbleFilter,
+    rumbleFilter2,
     bassFilter,
     midFilter,
     trebleFilter,
@@ -296,6 +463,7 @@ export function getOrCreateTrackDsp(trackId: string): TrackDspStrip {
     compressorNode,
     limiterNode,
     activeSource: null,
+    activeSourcePath: null,
     startedAtCtxTime: 0,
     startedAtOffset: 0,
   };
@@ -327,10 +495,10 @@ export function updateTrackDspParameters(
   const pan = Math.max(-1.0, Math.min(1.0, options.pan ?? 0));
   const noiseReduction = Boolean(options.noiseReductionEnabled);
   const cutoffHz = options.highPassEnabled
-    ? Math.max(60, Math.min(200, options.highPassHz ?? 80))
+    ? Math.max(20, Math.min(500, options.highPassHz ?? 80))
     : noiseReduction
     ? 85
-    : 20;
+    : 10;
 
   const dynEnabled = Boolean(options.dynamicsEnabled);
   const compRatio = dynEnabled ? Math.max(1.0, Math.min(12.0, options.compressorRatio ?? 3.0)) : 1.0;
@@ -339,7 +507,8 @@ export function updateTrackDspParameters(
   const limiterThreshold = dynEnabled ? Math.max(-12, Math.min(-0.1, options.ceilingDb ?? -1.0)) : 0;
 
   try {
-    strip.rumbleFilter.frequency.setTargetAtTime(cutoffHz, now, 0.02);
+    strip.rumbleFilter.frequency.setTargetAtTime(cutoffHz, now, 0.015);
+    strip.rumbleFilter2.frequency.setTargetAtTime(cutoffHz, now, 0.015);
     strip.bassFilter.gain.setTargetAtTime(bass, now, 0.01);
     strip.midFilter.gain.setTargetAtTime(mid, now, 0.01);
     strip.trebleFilter.gain.setTargetAtTime(treble, now, 0.01);
@@ -351,6 +520,7 @@ export function updateTrackDspParameters(
     strip.limiterNode.ratio.setTargetAtTime(limiterRatio, now, 0.01);
   } catch {
     strip.rumbleFilter.frequency.value = cutoffHz;
+    strip.rumbleFilter2.frequency.value = cutoffHz;
     strip.bassFilter.gain.value = bass;
     strip.midFilter.gain.value = mid;
     strip.trebleFilter.gain.value = treble;
@@ -369,7 +539,8 @@ export function updateTrackDspParameters(
 export function startTrackBufferPlayback(
   trackId: string,
   audioBuffer: AudioBuffer,
-  offsetSec: number
+  offsetSec: number,
+  sourcePath?: string
 ): void {
   const strip = getOrCreateTrackDsp(trackId);
   const ctx = getSharedAudioContext();
@@ -395,12 +566,14 @@ export function startTrackBufferPlayback(
   source.start(0, safeOffset);
 
   strip.activeSource = source;
+  strip.activeSourcePath = sourcePath ?? null;
   strip.startedAtCtxTime = ctx.currentTime;
   strip.startedAtOffset = safeOffset;
 
   source.onended = () => {
     if (strip.activeSource === source) {
       strip.activeSource = null;
+      strip.activeSourcePath = null;
     }
   };
 }
@@ -417,14 +590,19 @@ export function stopTrackBufferPlayback(trackId: string): void {
     strip.activeSource.disconnect();
   } catch {}
   strip.activeSource = null;
+  strip.activeSourcePath = null;
 }
 
 /**
  * Returns whether an AudioBuffer is actively playing through the track's DSP chain.
  */
-export function isTrackBufferActive(trackId: string): boolean {
+export function isTrackBufferActive(trackId: string, expectedSourcePath?: string): boolean {
   const strip = trackDspMap.get(trackId);
-  return Boolean(strip && strip.activeSource);
+  if (!strip || !strip.activeSource) return false;
+  if (expectedSourcePath !== undefined && strip.activeSourcePath !== expectedSourcePath) {
+    return false;
+  }
+  return true;
 }
 
 /**

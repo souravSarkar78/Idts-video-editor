@@ -66,7 +66,6 @@ const EffectCard: React.FC<EffectCardProps> = ({
           style={{
             filter: item.cssFilter || undefined,
           }}
-          loading="lazy"
         />
 
         {/* Category Pill Tag */}
@@ -118,6 +117,7 @@ export const EffectsPanel: React.FC = () => {
   const {
     tracks,
     playhead,
+    isPlaying,
     selectedClipId,
     samplePreviewMode,
     videoFrameSnapshot,
@@ -132,6 +132,7 @@ export const EffectsPanel: React.FC = () => {
     useShallow((state) => ({
       tracks: state.tracks,
       playhead: state.playhead,
+      isPlaying: state.isPlaying,
       selectedClipId: state.selectedClipId,
       samplePreviewMode: state.samplePreviewMode || 'default',
       videoFrameSnapshot: state.videoFrameSnapshot || null,
@@ -168,12 +169,29 @@ export const EffectsPanel: React.FC = () => {
   const appliedFilterName = activeClip?.filterName;
   const appliedIntensity = Math.round((activeClip?.filterIntensity ?? 1.0) * 100);
 
-  // When switching to 'video_frame' mode, automatically request snapshot
+  // Capture timeline frame only when paused (never spam captures while video is playing)
+  const prevPlayingRef = useRef(isPlaying);
+  const prevModeRef = useRef(samplePreviewMode);
   useEffect(() => {
-    if (samplePreviewMode === 'video_frame') {
-      refreshVideoFrameSnapshot();
+    const justPaused = prevPlayingRef.current && !isPlaying;
+    const justSwitchedToFrame = prevModeRef.current !== 'video_frame' && samplePreviewMode === 'video_frame';
+    prevPlayingRef.current = isPlaying;
+    prevModeRef.current = samplePreviewMode;
+
+    if (samplePreviewMode !== 'video_frame' || isPlaying) {
+      return;
     }
-  }, [samplePreviewMode, playhead, selectedClipId, refreshVideoFrameSnapshot]);
+
+    if (justPaused || justSwitchedToFrame) {
+      refreshVideoFrameSnapshot(true);
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      refreshVideoFrameSnapshot();
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [samplePreviewMode, isPlaying, playhead, selectedClipId, refreshVideoFrameSnapshot]);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -342,7 +360,7 @@ export const EffectsPanel: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setSamplePreviewMode('video_frame');
-                  refreshVideoFrameSnapshot();
+                  refreshVideoFrameSnapshot(true);
                 }}
                 className={`flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium whitespace-nowrap transition-all cursor-pointer ${
                   samplePreviewMode === 'video_frame'
@@ -358,7 +376,7 @@ export const EffectsPanel: React.FC = () => {
               {samplePreviewMode === 'video_frame' && (
                 <button
                   type="button"
-                  onClick={() => refreshVideoFrameSnapshot()}
+                  onClick={() => refreshVideoFrameSnapshot(true)}
                   disabled={isVideoFrameLoading}
                   className="p-1 hover:text-[#38BDF8] text-[#8E9CAE] disabled:opacity-50 transition-colors ml-0.5 cursor-pointer"
                   title="Refresh timeline frame"

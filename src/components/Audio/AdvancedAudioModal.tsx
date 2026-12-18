@@ -11,6 +11,7 @@ import {
   Pause,
   Waves,
   CheckCircle2,
+  Check,
 } from 'lucide-react';
 import { AlertTriangle } from '@/components/Icons';
 import { useShallow } from 'zustand/react/shallow';
@@ -23,17 +24,35 @@ import {
   subscribeRuntimeFloatDetection,
 } from '../../utils/audioFloatUtils';
 import {
+  evalAudioFadeGain,
   getCachedAudioBuffer,
+  getClipFadeMultiplier,
   getSharedAudioContext,
   loadAudioBuffer,
+  resolveClipFadeParams,
   unlockAudioContext,
 } from '../../utils/audioMastering';
 import { resolveLocalAssetSrc } from '../../utils/frameCacheService';
+
+interface AudioMasteringDraft {
+  volumeDb: number;
+  pan: number;
+  bassGain: number;
+  midGain: number;
+  trebleGain: number;
+  highPassEnabled: boolean;
+  highPassHz: number;
+  dynamicsEnabled: boolean;
+  compressorRatio: number;
+  ceilingDb: number;
+  denoiseUseFloat32: boolean;
+}
 
 interface AuditionRig {
   kind: 'webaudio';
   source: AudioBufferSourceNode;
   hpf: BiquadFilterNode;
+  hpf2: BiquadFilterNode;
   bass: BiquadFilterNode;
   mid: BiquadFilterNode;
   treble: BiquadFilterNode;
@@ -95,7 +114,8 @@ export const AdvancedAudioModal: React.FC = () => {
   const [isAuditioning, setIsAuditioning] = useState(false);
   const [isDraggingPlaybar, setIsDraggingPlaybar] = useState(false);
   const [modalPlayRelSec, setModalPlayRelSec] = useState(0);
-  const [isRebakingDenoise, setIsRebakingDenoise] = useState(false);
+  const [isApplying, setIsApplying] = useState(false);
+  const [draft, setDraft] = useState<AudioMasteringDraft | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const waveformBoxRef = useRef<HTMLDivElement>(null);
@@ -146,16 +166,33 @@ export const AdvancedAudioModal: React.FC = () => {
     ? waveformData[targetClip.filePath] || []
     : [];
 
-  const volumeDb = targetClip?.volumeDb ?? targetClip?.audioProcessing?.gainDb ?? 0;
-  const pan = targetClip?.audioProcessing?.pan ?? targetClip?.pan ?? 0;
-  const bassGain = targetClip?.audioProcessing?.bassGain ?? targetClip?.bassGain ?? 0;
-  const midGain = targetClip?.audioProcessing?.midGain ?? targetClip?.midGain ?? 0;
-  const trebleGain = targetClip?.audioProcessing?.trebleGain ?? targetClip?.trebleGain ?? 0;
-  const highPassEnabled = Boolean(targetClip?.audioProcessing?.highPassEnabled);
-  const highPassHz = targetClip?.audioProcessing?.highPassHz ?? 80;
-  const dynamicsEnabled = Boolean(targetClip?.audioProcessing?.dynamicsEnabled);
-  const compressorRatio = targetClip?.audioProcessing?.compressorRatio ?? 3.0;
-  const ceilingDb = targetClip?.audioProcessing?.ceilingDb ?? -1.0;
+  const savedVolumeDb = targetClip?.volumeDb ?? targetClip?.audioProcessing?.gainDb ?? 0;
+  const savedPan = targetClip?.audioProcessing?.pan ?? targetClip?.pan ?? 0;
+  const savedBassGain = targetClip?.audioProcessing?.bassGain ?? targetClip?.bassGain ?? 0;
+  const savedMidGain = targetClip?.audioProcessing?.midGain ?? targetClip?.midGain ?? 0;
+  const savedTrebleGain = targetClip?.audioProcessing?.trebleGain ?? targetClip?.trebleGain ?? 0;
+  const savedHighPassEnabled = Boolean(targetClip?.audioProcessing?.highPassEnabled);
+  const savedHighPassHz = targetClip?.audioProcessing?.highPassHz ?? 80;
+  const savedDynamicsEnabled = Boolean(targetClip?.audioProcessing?.dynamicsEnabled);
+  const savedCompressorRatio = targetClip?.audioProcessing?.compressorRatio ?? 3.0;
+  const savedCeilingDb = targetClip?.audioProcessing?.ceilingDb ?? -1.0;
+
+  const volumeDb = draft?.volumeDb ?? savedVolumeDb;
+  const pan = draft?.pan ?? savedPan;
+  const bassGain = draft?.bassGain ?? savedBassGain;
+  const midGain = draft?.midGain ?? savedMidGain;
+  const trebleGain = draft?.trebleGain ?? savedTrebleGain;
+  const highPassEnabled = draft?.highPassEnabled ?? savedHighPassEnabled;
+  const highPassHz = draft?.highPassHz ?? savedHighPassHz;
+  const dynamicsEnabled = draft?.dynamicsEnabled ?? savedDynamicsEnabled;
+  const compressorRatio = draft?.compressorRatio ?? savedCompressorRatio;
+  const ceilingDb = draft?.ceilingDb ?? savedCeilingDb;
+  const { fadeInSeconds, fadeOutSeconds, fadeInCurve, fadeOutCurve } =
+    resolveClipFadeParams(targetClip);
+  const targetClipRef = useRef<Clip | null>(null);
+  targetClipRef.current = targetClip;
+  const volumeDbRef = useRef(volumeDb);
+  volumeDbRef.current = volumeDb;
 
   const setPlayheadRel = useCallback(
     (nextSec: number) => {
@@ -247,13 +284,23 @@ export const AdvancedAudioModal: React.FC = () => {
 
       if (buf) {
         const ctx = getSharedAudioContext();
+        if (ctx.state === 'suspended') {
+          await ctx.resume().catch(() => {});
+        }
         const source = ctx.createBufferSource();
         source.buffer = buf;
 
+        // Cascaded 4th-order (-24 dB/oct) Linkwitz-Riley high-pass filter
+        const hpfFreq = highPassEnabled ? Math.max(20, Math.min(500, highPassHz)) : 10;
         const hpf = ctx.createBiquadFilter();
         hpf.type = 'highpass';
-        hpf.frequency.value = highPassEnabled ? highPassHz : 20;
-        hpf.Q.value = 0.7;
+        hpf.frequency.value = hpfFreq;
+        hpf.Q.value = 0.707;
+
+        const hpf2 = ctx.createBiquadFilter();
+        hpf2.type = 'highpass';
+        hpf2.frequency.value = hpfFreq;
+        hpf2.Q.value = 0.707;
 
         const bass = ctx.createBiquadFilter();
         bass.type = 'lowshelf';
@@ -293,6 +340,7 @@ export const AdvancedAudioModal: React.FC = () => {
 
         source
           .connect(hpf)
+          .connect(hpf2)
           .connect(bass)
           .connect(mid)
           .connect(treble)
@@ -310,6 +358,7 @@ export const AdvancedAudioModal: React.FC = () => {
           kind: 'webaudio',
           source,
           hpf,
+          hpf2,
           bass,
           mid,
           treble,
@@ -345,6 +394,12 @@ export const AdvancedAudioModal: React.FC = () => {
             stopAuditionRef.current();
             return;
           }
+          const fadeMult = getClipFadeMultiplier(targetClipRef.current, curRel);
+          rig.gain.gain.setTargetAtTime(
+            dbToLinearGain(volumeDbRef.current) * fadeMult,
+            ctx.currentTime,
+            0.01
+          );
           setPlayheadRel(curRel);
           rafRef.current = requestAnimationFrame(tick);
         };
@@ -376,6 +431,8 @@ export const AdvancedAudioModal: React.FC = () => {
           setPlayheadRel(clipDurationSec);
           return;
         }
+        const fadeMult = getClipFadeMultiplier(targetClipRef.current, curRel);
+        audioEl.volume = Math.max(0, Math.min(1, dbToLinearGain(volumeDbRef.current) * fadeMult));
         setPlayheadRel(curRel);
         rafRef.current = requestAnimationFrame(tickElement);
       };
@@ -402,17 +459,45 @@ export const AdvancedAudioModal: React.FC = () => {
 
   startAuditionAtRef.current = startAuditionAt;
 
-  // Pause background timeline playback immediately when modal opens & reset playbar on clip switch
+  const floatInfo = useMemo(
+    () => getClipFloatAudioInfo(targetClip, matchingAsset, rawSourcePeaks),
+    [targetClip, matchingAsset, rawSourcePeaks]
+  );
+
+  const denoiseEnabled = Boolean(
+    targetClip?.audioProcessing?.noiseProfile?.noiseReductionEnabled
+  );
+  const savedDenoiseUseFloat32 =
+    targetClip?.audioProcessing?.denoiseUseFloat32 ?? floatInfo.isFloat;
+  const denoiseUseFloat32 = draft?.denoiseUseFloat32 ?? savedDenoiseUseFloat32;
+
+  // Pause background timeline playback immediately when modal opens & seed draft snapshot from targetClip
   useEffect(() => {
-    if (isAdvancedAudioModalOpen) {
+    if (isAdvancedAudioModalOpen && targetClip) {
       const store = useTimelineStore.getState();
       if (store.isPlaying) {
         store.setIsPlaying(false);
       }
       setPlayheadRel(0);
-    } else {
+      setDraft({
+        volumeDb: targetClip.volumeDb ?? targetClip.audioProcessing?.gainDb ?? 0,
+        pan: targetClip.audioProcessing?.pan ?? targetClip.pan ?? 0,
+        bassGain: targetClip.audioProcessing?.bassGain ?? targetClip.bassGain ?? 0,
+        midGain: targetClip.audioProcessing?.midGain ?? targetClip.midGain ?? 0,
+        trebleGain: targetClip.audioProcessing?.trebleGain ?? targetClip.trebleGain ?? 0,
+        highPassEnabled: Boolean(targetClip.audioProcessing?.highPassEnabled),
+        highPassHz: targetClip.audioProcessing?.highPassHz ?? 80,
+        dynamicsEnabled: Boolean(targetClip.audioProcessing?.dynamicsEnabled),
+        compressorRatio: targetClip.audioProcessing?.compressorRatio ?? 3.0,
+        ceilingDb: targetClip.audioProcessing?.ceilingDb ?? -1.0,
+        denoiseUseFloat32: targetClip.audioProcessing?.denoiseUseFloat32 ?? floatInfo.isFloat,
+      });
+    } else if (!isAdvancedAudioModalOpen) {
       stopAudition();
+      setDraft(null);
     }
+    // Re-seed only on open/close or clip switch so live edits are never overwritten
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdvancedAudioModalOpen, advancedAudioClipId, setPlayheadRel, stopAudition]);
 
   // Subscribe to WAV header / AudioBuffer float detection updates
@@ -479,17 +564,6 @@ export const AdvancedAudioModal: React.FC = () => {
     };
   }, [isAdvancedAudioModalOpen, clipDurationSec, setIsAdvancedAudioModalOpen]);
 
-  const floatInfo = useMemo(
-    () => getClipFloatAudioInfo(targetClip, matchingAsset, rawSourcePeaks),
-    [targetClip, matchingAsset, rawSourcePeaks]
-  );
-
-  const denoiseEnabled = Boolean(
-    targetClip?.audioProcessing?.noiseProfile?.noiseReductionEnabled
-  );
-  const denoiseUseFloat32 =
-    targetClip?.audioProcessing?.denoiseUseFloat32 ?? floatInfo.isFloat;
-
   const analysisPeaks = rawSourcePeaks.length > 0 ? rawSourcePeaks : peaks;
   const headroom = useMemo(
     () =>
@@ -509,7 +583,9 @@ export const AdvancedAudioModal: React.FC = () => {
     if (active.kind === 'webaudio') {
       const ctx = getSharedAudioContext();
       const now = ctx.currentTime;
-      active.hpf.frequency.setTargetAtTime(highPassEnabled ? highPassHz : 20, now, 0.015);
+      const hpfFreq = highPassEnabled ? Math.max(20, Math.min(500, highPassHz)) : 10;
+      active.hpf.frequency.setTargetAtTime(hpfFreq, now, 0.015);
+      active.hpf2.frequency.setTargetAtTime(hpfFreq, now, 0.015);
       active.bass.gain.setTargetAtTime(bassGain, now, 0.01);
       active.mid.gain.setTargetAtTime(midGain, now, 0.01);
       active.treble.gain.setTargetAtTime(trebleGain, now, 0.01);
@@ -661,9 +737,21 @@ export const AdvancedAudioModal: React.FC = () => {
 
           const noise = getMicroNoise(x, 57);
           const spikeFactor = 0.85 + 0.15 * noise;
-          const hpVisualFactor = highPassEnabled ? 0.96 : 1.0;
+          // Visual low-cut attenuation preview proportional to HPF cutoff frequency
+          const hpVisualFactor = highPassEnabled
+            ? Math.max(0.66, 1.0 - Math.min(1, Math.max(0.06, (highPassHz - 20) / 480)) * 0.34)
+            : 1.0;
 
-          const scaledLinear = envelope * gainLinear * hpVisualFactor;
+          const relSecAtX = (x / Math.max(1, cssW)) * durSec;
+          let fadeMult = 1.0;
+          if (fadeInSeconds > 0.005 && relSecAtX < fadeInSeconds) {
+            fadeMult *= evalAudioFadeGain(relSecAtX / fadeInSeconds, fadeInCurve);
+          }
+          if (fadeOutSeconds > 0.005 && relSecAtX > durSec - fadeOutSeconds) {
+            fadeMult *= evalAudioFadeGain((durSec - relSecAtX) / fadeOutSeconds, fadeOutCurve);
+          }
+
+          const scaledLinear = envelope * gainLinear * hpVisualFactor * fadeMult;
           const effectiveLinear = dynamicsEnabled
             ? Math.min(scaledLinear, limitLinear)
             : scaledLinear;
@@ -761,6 +849,66 @@ export const AdvancedAudioModal: React.FC = () => {
       }
     }
 
+    // Draw Fade In & Fade Out Envelopes on the modal waveform
+    if (fadeInSeconds > 0.005) {
+      const fadeInW = Math.min(cssW, (fadeInSeconds / Math.max(0.05, durSec)) * cssW);
+      const steps = fadeInCurve === 'linear' ? 1 : 28;
+      ctx.fillStyle = 'rgba(7, 9, 14, 0.52)';
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(fadeInW, 0);
+      for (let i = steps; i >= 0; i--) {
+        const u = i / steps;
+        const fx = u * fadeInW;
+        const fy = cssH * (1 - evalAudioFadeGain(u, fadeInCurve));
+        ctx.lineTo(fx, fy);
+      }
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = '#F59E0B';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let i = 0; i <= steps; i++) {
+        const u = i / steps;
+        const fx = u * fadeInW;
+        const fy = cssH * (1 - evalAudioFadeGain(u, fadeInCurve));
+        if (i === 0) ctx.moveTo(fx, fy);
+        else ctx.lineTo(fx, fy);
+      }
+      ctx.stroke();
+    }
+
+    if (fadeOutSeconds > 0.005) {
+      const fadeOutW = Math.min(cssW, (fadeOutSeconds / Math.max(0.05, durSec)) * cssW);
+      const xStart = Math.max(0, cssW - fadeOutW);
+      const steps = fadeOutCurve === 'linear' ? 1 : 28;
+      ctx.fillStyle = 'rgba(7, 9, 14, 0.52)';
+      ctx.beginPath();
+      ctx.moveTo(xStart, 0);
+      ctx.lineTo(cssW, 0);
+      for (let i = steps; i >= 0; i--) {
+        const s = i / steps;
+        const fx = xStart + s * fadeOutW;
+        const fy = cssH * (1 - evalAudioFadeGain(1 - s, fadeOutCurve));
+        ctx.lineTo(fx, fy);
+      }
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = '#F59E0B';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let i = 0; i <= steps; i++) {
+        const s = i / steps;
+        const fx = xStart + s * fadeOutW;
+        const fy = cssH * (1 - evalAudioFadeGain(1 - s, fadeOutCurve));
+        if (i === 0) ctx.moveTo(fx, fy);
+        else ctx.lineTo(fx, fy);
+      }
+      ctx.stroke();
+    }
+
     ctx.restore();
   }, [
     targetClip,
@@ -771,6 +919,10 @@ export const AdvancedAudioModal: React.FC = () => {
     dynamicsEnabled,
     compressorRatio,
     ceilingDb,
+    fadeInSeconds,
+    fadeOutSeconds,
+    fadeInCurve,
+    fadeOutCurve,
     floatInfo.isFloat,
     headroom.hasOverZeroRaw,
     denoiseEnabled,
@@ -825,11 +977,11 @@ export const AdvancedAudioModal: React.FC = () => {
 
   const handleGainChange = (nextDb: number) => {
     const clamped = Math.max(-60, Math.min(12, Number(nextDb.toFixed(1))));
-    updateClipAdjustments(targetClip!.id, { volumeDb: clamped });
+    setDraft((prev) => (prev ? { ...prev, volumeDb: clamped } : prev));
   };
 
-  const patchProcessing = (patch: Partial<NonNullable<Clip['audioProcessing']>>) => {
-    updateClipAudioProcessing(targetClip!.id, patch);
+  const patchProcessing = (patch: Partial<AudioMasteringDraft>) => {
+    setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
   };
 
   const handleApplyEqPreset = (bass: number, mid: number, treble: number) => {
@@ -847,9 +999,8 @@ export const AdvancedAudioModal: React.FC = () => {
   };
 
   const handleResetAdvanced = () => {
-    updateClipAdjustments(targetClip!.id, { volumeDb: 0 });
-    patchProcessing({
-      gainDb: 0,
+    setDraft({
+      volumeDb: 0,
       pan: 0,
       bassGain: 0,
       midGain: 0,
@@ -863,14 +1014,53 @@ export const AdvancedAudioModal: React.FC = () => {
     });
   };
 
-  const handleRebakeDenoiseWithMode = async (nextFloat32: boolean) => {
-    patchProcessing({ denoiseUseFloat32: nextFloat32 });
-    if (!denoiseEnabled) return;
-    setIsRebakingDenoise(true);
+  const hasPendingChanges = Boolean(
+    draft &&
+      (Math.abs(draft.volumeDb - savedVolumeDb) > 0.01 ||
+        Math.abs(draft.pan - savedPan) > 0.005 ||
+        Math.abs(draft.bassGain - savedBassGain) > 0.01 ||
+        Math.abs(draft.midGain - savedMidGain) > 0.01 ||
+        Math.abs(draft.trebleGain - savedTrebleGain) > 0.01 ||
+        draft.highPassEnabled !== savedHighPassEnabled ||
+        Math.round(draft.highPassHz) !== Math.round(savedHighPassHz) ||
+        draft.dynamicsEnabled !== savedDynamicsEnabled ||
+        Math.abs(draft.compressorRatio - savedCompressorRatio) > 0.01 ||
+        Math.abs(draft.ceilingDb - savedCeilingDb) > 0.01 ||
+        draft.denoiseUseFloat32 !== savedDenoiseUseFloat32)
+  );
+
+  const handleCancelModal = () => {
+    stopAudition();
+    setDraft(null);
+    setIsAdvancedAudioModalOpen(false);
+  };
+
+  const handleApplyChanges = async () => {
+    if (!targetClip || !draft || isApplying) return;
+    setIsApplying(true);
     try {
-      await applyClipSpectralDenoise(targetClip!.id);
+      stopAudition();
+      updateClipAdjustments(targetClip.id, { volumeDb: draft.volumeDb });
+      updateClipAudioProcessing(targetClip.id, {
+        gainDb: draft.volumeDb,
+        pan: draft.pan,
+        bassGain: draft.bassGain,
+        midGain: draft.midGain,
+        trebleGain: draft.trebleGain,
+        highPassEnabled: draft.highPassEnabled,
+        highPassHz: draft.highPassHz,
+        dynamicsEnabled: draft.dynamicsEnabled,
+        compressorRatio: draft.compressorRatio,
+        ceilingDb: draft.ceilingDb,
+        denoiseUseFloat32: draft.denoiseUseFloat32,
+      });
+      if (denoiseEnabled && draft.denoiseUseFloat32 !== savedDenoiseUseFloat32) {
+        await applyClipSpectralDenoise(targetClip.id);
+      }
+      setDraft(null);
+      setIsAdvancedAudioModalOpen(false);
     } finally {
-      setIsRebakingDenoise(false);
+      setIsApplying(false);
     }
   };
 
@@ -880,35 +1070,35 @@ export const AdvancedAudioModal: React.FC = () => {
 
   return (
     <div
-      onClick={() => setIsAdvancedAudioModalOpen(false)}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 select-none"
+      onClick={handleCancelModal}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 select-none"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-3xl max-h-[92vh] bg-[#12151C] border border-[#252A38] rounded-xl shadow-2xl overflow-hidden flex flex-col"
+        className="w-full max-w-2xl max-h-[88vh] bg-[#12151C] border border-[#252A38] rounded-xl shadow-2xl overflow-hidden flex flex-col"
       >
         <audio ref={fallbackAudioRef} className="hidden" preload="auto" />
 
-        {/* Header */}
-        <div className="px-5 py-3.5 bg-[#0D0F14] border-b border-[#222630] flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="p-2 rounded-lg bg-[#38BDF8]/15 border border-[#38BDF8]/30 text-[#38BDF8]">
-              <SlidersHorizontal size={18} />
+        {/* Compact Header */}
+        <div className="px-4 py-2.5 bg-[#0D0F14] border-b border-[#222630] flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="p-1.5 rounded-lg bg-[#38BDF8]/15 border border-[#38BDF8]/30 text-[#38BDF8]">
+              <SlidersHorizontal size={15} />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <h2 className="text-sm font-bold text-[#F0F3F8]">Advanced Audio Mastering</h2>
+                <h2 className="text-xs font-bold text-[#F0F3F8]">Advanced Audio Mastering</h2>
                 {floatInfo.isFloat ? (
-                  <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-[#38BDF8]/15 text-[#38BDF8] border border-[#38BDF8]/40">
+                  <span className="px-1.5 py-0.2 rounded text-[9px] font-mono font-bold bg-[#38BDF8]/15 text-[#38BDF8] border border-[#38BDF8]/40">
                     {floatInfo.bitDepth || 32}-BIT FLOAT
                   </span>
                 ) : (
-                  <span className="px-2 py-0.5 rounded text-[10px] font-mono font-semibold bg-[#1E222D] text-[#8A92A6] border border-[#2B3140]">
+                  <span className="px-1.5 py-0.2 rounded text-[9px] font-mono font-semibold bg-[#1E222D] text-[#8A92A6] border border-[#2B3140]">
                     {floatInfo.codec || 'PCM / AAC'}
                   </span>
                 )}
               </div>
-              <p className="text-[11px] text-[#64748B] truncate max-w-[460px]">
+              <p className="text-[10px] text-[#64748B] truncate max-w-[340px]">
                 {targetClip.name}
                 {floatInfo.sampleRate ? ` · ${(floatInfo.sampleRate / 1000).toFixed(1)} kHz` : ''}
                 {floatInfo.codec ? ` · ${floatInfo.codec}` : ''}
@@ -916,87 +1106,88 @@ export const AdvancedAudioModal: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="px-2 py-1 rounded bg-[#161922] border border-[#232836] text-[11px] font-mono text-[#CBD5E1]">
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="px-2 py-0.5 rounded bg-[#161922] border border-[#232836] text-[10px] font-mono text-[#CBD5E1]">
               {formatMmSsMs(modalPlayRelSec)} / {formatMmSsMs(clipDurationSec)}
             </span>
 
             <button
               onClick={handleToggleAudition}
-              className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition-colors cursor-pointer ${
+              className={`px-2 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1 border transition-colors cursor-pointer ${
                 isAuditioning
                   ? 'bg-red-500/20 border-red-500/40 text-red-300'
                   : 'bg-[#10B981]/15 hover:bg-[#10B981]/25 border-[#10B981]/40 text-[#10B981]'
               }`}
-              title="Play/Pause modal audition (Spacebar)"
+              title="Play/Pause modal preview (Spacebar)"
             >
-              {isAuditioning ? <Pause size={12} /> : <Play size={12} />}
+              {isAuditioning ? <Pause size={11} /> : <Play size={11} />}
               <span>{isAuditioning ? 'Pause' : 'Play'}</span>
             </button>
 
             <button
               onClick={handleResetAdvanced}
-              className="p-1.5 rounded-lg text-[#64748B] hover:text-[#F0F3F8] hover:bg-[#1E222D] transition-colors cursor-pointer"
-              title="Reset Gain, EQ, Pan, High-Pass & Dynamics"
+              className="p-1 rounded-md text-[#64748B] hover:text-[#F0F3F8] hover:bg-[#1E222D] transition-colors cursor-pointer"
+              title="Reset draft controls to flat"
             >
-              <RotateCcw size={15} />
+              <RotateCcw size={14} />
             </button>
 
             <button
-              onClick={() => setIsAdvancedAudioModalOpen(false)}
-              className="p-1.5 rounded-lg text-[#64748B] hover:text-[#F0F3F8] hover:bg-[#1E222D] transition-colors cursor-pointer"
+              onClick={handleCancelModal}
+              className="p-1 rounded-md text-[#64748B] hover:text-[#F0F3F8] hover:bg-[#1E222D] transition-colors cursor-pointer"
+              title="Close without saving"
             >
-              <X size={16} />
+              <X size={15} />
             </button>
           </div>
         </div>
 
-        {/* Scrollable Content */}
-        <div className="p-5 space-y-4 overflow-y-auto">
+        {/* Scrollable Compact Content */}
+        <div className="p-3.5 space-y-2.5 overflow-y-auto">
           {/* Interactive Waveform + Playbar Scrub + Headroom Telemetry */}
-          <div className="rounded-xl bg-[#090C12] border border-[#222630] p-3 space-y-2.5">
-            <div className="flex items-center justify-between flex-wrap gap-2">
-              <div className="flex items-center gap-2 text-[11px] font-mono">
-                <Waves size={13} className="text-[#7B88EB]" />
-                <span className="text-[#8A92A6]">Raw Peak:</span>
+          <div className="rounded-lg bg-[#090C12] border border-[#222630] p-2.5 space-y-1.5">
+            <div className="flex items-center justify-between flex-wrap gap-1.5">
+              <div className="flex items-center gap-1.5 text-[10px] font-mono">
+                <Waves size={12} className="text-[#7B88EB]" />
+                <span className="text-[#8A92A6]">Raw:</span>
                 <span
                   className={`font-bold ${
                     headroom.hasOverZeroRaw ? 'text-[#38BDF8]' : 'text-[#F0F3F8]'
                   }`}
                 >
-                  {headroom.hasRealPeaks ? `${headroom.rawMaxDb >= 0 ? '+' : ''}${headroom.rawMaxDb.toFixed(1)} dBFS` : '—'}
+                  {headroom.hasRealPeaks ? `${headroom.rawMaxDb >= 0 ? '+' : ''}${headroom.rawMaxDb.toFixed(1)} dB` : '—'}
                 </span>
                 <span className="text-[#475569]">|</span>
-                <span className="text-[#8A92A6]">Output Peak:</span>
+                <span className="text-[#8A92A6]">Out:</span>
                 <span
                   className={`font-bold ${
                     headroom.isSafeForAac ? 'text-[#10B981]' : 'text-red-400'
                   }`}
                 >
                   {headroom.hasRealPeaks
-                    ? `${headroom.effectiveOutputMaxDb >= 0 ? '+' : ''}${headroom.effectiveOutputMaxDb.toFixed(1)} dBFS`
+                    ? `${headroom.effectiveOutputMaxDb >= 0 ? '+' : ''}${headroom.effectiveOutputMaxDb.toFixed(1)} dB`
                     : '—'}
                 </span>
               </div>
 
               {/* Active DSP markers reflected on waveform */}
-              <div className="flex items-center gap-1.5 text-[10px] font-mono flex-wrap">
-                <span className="px-1.5 py-0.5 rounded bg-[#181C26] text-[#F0F3F8] border border-[#262C3B]">
+              <div className="flex items-center gap-1 text-[9px] font-mono flex-wrap">
+                <span className="px-1.5 py-0.2 rounded bg-[#181C26] text-[#F0F3F8] border border-[#262C3B]">
                   GAIN {volumeDb > 0 ? `+${volumeDb.toFixed(1)}` : volumeDb.toFixed(1)} dB
                 </span>
                 {(bassGain !== 0 || midGain !== 0 || trebleGain !== 0) && (
-                  <span className="px-1.5 py-0.5 rounded bg-[#7B88EB]/15 text-[#A5B4FC] border border-[#7B88EB]/30">
+                  <span className="px-1.5 py-0.2 rounded bg-[#7B88EB]/15 text-[#A5B4FC] border border-[#7B88EB]/30">
                     EQ {bassGain >= 0 ? `+${bassGain}` : bassGain}/{midGain >= 0 ? `+${midGain}` : midGain}/
                     {trebleGain >= 0 ? `+${trebleGain}` : trebleGain}
                   </span>
                 )}
                 {highPassEnabled && (
-                  <span className="px-1.5 py-0.5 rounded bg-[#38BDF8]/15 text-[#38BDF8] border border-[#38BDF8]/30">
+                  <span className="px-1.5 py-0.2 rounded bg-[#38BDF8]/15 text-[#38BDF8] border border-[#38BDF8]/30">
                     HPF {Math.round(highPassHz)} Hz
                   </span>
                 )}
                 {dynamicsEnabled && (
-                  <span className="px-1.5 py-0.5 rounded bg-[#10B981]/15 text-[#10B981] border border-[#10B981]/30">
+                  <span className="px-1.5 py-0.2 rounded bg-[#10B981]/15 text-[#10B981] border border-[#10B981]/30">
                     CEIL {ceilingDb.toFixed(1)} dB
                   </span>
                 )}
@@ -1008,7 +1199,7 @@ export const AdvancedAudioModal: React.FC = () => {
               ref={waveformBoxRef}
               onMouseDown={handleWaveformMouseDown}
               title="Click anywhere to play from that time, or drag playbar to scrub (Space = Play/Pause)"
-              className={`relative w-full h-40 rounded-lg border border-[#1B202C] overflow-hidden ${
+              className={`relative w-full h-24 rounded-md border border-[#1B202C] overflow-hidden ${
                 isDraggingPlaybar ? 'cursor-ew-resize' : 'cursor-pointer'
               }`}
             >
@@ -1025,58 +1216,73 @@ export const AdvancedAudioModal: React.FC = () => {
                 style={{ left: `${playbarPct}%` }}
                 className="absolute top-0 bottom-0 -translate-x-1/2 z-20 pointer-events-none flex flex-col items-center"
               >
-                <div className="w-3 h-2.5 bg-[#38BDF8] rounded-b-sm shadow-[0_0_8px_rgba(56,189,248,0.85)] border border-white/60" />
+                <div className="w-2.5 h-2 bg-[#38BDF8] rounded-b-sm shadow-[0_0_8px_rgba(56,189,248,0.85)] border border-white/60" />
                 <div className="w-[1.5px] flex-1 bg-[#38BDF8] shadow-[0_0_6px_rgba(56,189,248,0.7)]" />
               </div>
             </div>
 
             {/* Legend & Scrub Hint */}
-            <div className="flex items-center justify-between flex-wrap gap-2 text-[10px] text-[#8A92A6]">
-              <div className="flex items-center gap-3 flex-wrap">
+            <div className="flex items-center justify-between flex-wrap gap-1.5 text-[9px] text-[#8A92A6]">
+              <div className="flex items-center gap-2.5 flex-wrap">
                 <span className="flex items-center gap-1">
-                  <span className="w-2.5 h-2.5 rounded-xs bg-[#38BDF8]/60 border border-[#38BDF8]/80 inline-block" />
-                  Recoverable &gt;0 dBFS Float
+                  <span className="w-2 h-2 rounded-xs bg-[#38BDF8]/60 border border-[#38BDF8]/80 inline-block" />
+                  &gt;0 dBFS Float
                 </span>
                 <span className="flex items-center gap-1">
-                  <span className="w-2.5 h-2.5 rounded-xs bg-[#EF4444] inline-block" />
-                  Post-Export Clipping
+                  <span className="w-2 h-2 rounded-xs bg-[#EF4444] inline-block" />
+                  Clipping
                 </span>
                 <span className="flex items-center gap-1">
-                  <span className="w-3 h-0.5 border-t border-dashed border-[#10B981] inline-block" />
+                  <span className="w-2.5 h-0.5 border-t border-dashed border-[#10B981] inline-block" />
                   Ceiling
                 </span>
               </div>
-              <span className="text-[#64748B]">Click or drag waveform to play from time · Space = Play/Pause</span>
+              <span className="text-[#64748B]">Click/drag to audition · Space = Play/Pause</span>
             </div>
           </div>
 
           {/* Controls Grid */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
             {/* 1. Gain & Headroom Recovery */}
-            <div className="rounded-xl bg-[#0D0E12] border border-[#222630] p-3.5 space-y-3 md:col-span-2">
+            <div className="rounded-lg bg-[#0D0E12] border border-[#222630] p-2.5 space-y-2 md:col-span-2">
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-2">
-                  <Volume2 size={14} className="text-[#10B981]" />
-                  <span className="text-xs font-bold text-[#F0F3F8]">
+                <div className="flex items-center gap-1.5">
+                  <Volume2 size={13} className="text-[#10B981]" />
+                  <span className="text-[11px] font-bold text-[#F0F3F8]">
                     1. Gain &amp; Headroom Recovery (dB)
                   </span>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5 flex-wrap">
                   {headroom.recommendedGainDbToMinusOne !== null && (
                     <button
                       onClick={() => handleGainChange(headroom.recommendedGainDbToMinusOne!)}
-                      className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 text-[#38BDF8] border border-[#38BDF8]/40 transition-colors cursor-pointer"
+                      className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 text-[#38BDF8] border border-[#38BDF8]/40 transition-colors cursor-pointer"
                       title={`Set gain to ${headroom.recommendedGainDbToMinusOne} dB so highest peak lands at -1.0 dBFS`}
                     >
-                      Auto-Attenuate Peaks to -1 dBFS ({headroom.recommendedGainDbToMinusOne >= 0 ? '+' : ''}
+                      Auto-Attenuate to -1 dBFS ({headroom.recommendedGainDbToMinusOne >= 0 ? '+' : ''}
                       {headroom.recommendedGainDbToMinusOne.toFixed(1)} dB)
                     </button>
                   )}
+                  <div className="flex items-center gap-1">
+                    {[-18, -12, -6, 0, 6].map((preset) => (
+                      <button
+                        key={preset}
+                        onClick={() => handleGainChange(preset)}
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-mono border cursor-pointer transition-colors ${
+                          Math.abs(volumeDb - preset) < 0.05
+                            ? 'bg-[#10B981]/20 border-[#10B981]/40 text-[#10B981]'
+                            : 'bg-[#171A23] border-[#252A38] text-[#8A92A6] hover:text-white'
+                        }`}
+                      >
+                        {preset > 0 ? `+${preset}` : preset}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
 
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2.5">
                 <input
                   type="range"
                   min={-60}
@@ -1097,36 +1303,17 @@ export const AdvancedAudioModal: React.FC = () => {
                       const val = parseFloat(e.target.value);
                       if (!Number.isNaN(val)) handleGainChange(val);
                     }}
-                    className="w-16 bg-[#171A23] border border-[#262C3A] rounded px-2 py-1 text-xs font-mono text-[#F0F3F8] text-right outline-none focus:border-[#10B981]"
+                    className="w-14 bg-[#171A23] border border-[#262C3A] rounded px-1.5 py-0.5 text-[11px] font-mono text-[#F0F3F8] text-right outline-none focus:border-[#10B981]"
                   />
-                  <span className="text-[11px] font-mono text-[#8A92A6]">dB</span>
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between text-[10px] text-[#64748B]">
-                <span>Quick trim:</span>
-                <div className="flex items-center gap-1.5">
-                  {[-18, -12, -6, 0, 6].map((preset) => (
-                    <button
-                      key={preset}
-                      onClick={() => handleGainChange(preset)}
-                      className={`px-2 py-0.5 rounded font-mono border cursor-pointer transition-colors ${
-                        Math.abs(volumeDb - preset) < 0.05
-                          ? 'bg-[#10B981]/20 border-[#10B981]/40 text-[#10B981]'
-                          : 'bg-[#171A23] border-[#252A38] text-[#8A92A6] hover:text-white'
-                      }`}
-                    >
-                      {preset > 0 ? `+${preset}` : preset} dB
-                    </button>
-                  ))}
+                  <span className="text-[10px] font-mono text-[#8A92A6]">dB</span>
                 </div>
               </div>
             </div>
 
             {/* 2. High-Pass / Low-Cut Filter */}
-            <div className="rounded-xl bg-[#0D0E12] border border-[#222630] p-3.5 space-y-3">
+            <div className="rounded-lg bg-[#0D0E12] border border-[#222630] p-2.5 space-y-2">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-[#F0F3F8]">
+                <span className="text-[11px] font-bold text-[#F0F3F8]">
                   2. High-Pass / Low-Cut Filter
                 </span>
                 <label className="relative inline-flex items-center cursor-pointer">
@@ -1145,8 +1332,8 @@ export const AdvancedAudioModal: React.FC = () => {
                 </label>
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-[11px]">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10px]">
                   <span className="text-[#8A92A6]">Cutoff Frequency</span>
                   <span className="font-mono font-bold text-[#38BDF8]">
                     {Math.round(highPassHz)} Hz
@@ -1154,8 +1341,8 @@ export const AdvancedAudioModal: React.FC = () => {
                 </div>
                 <input
                   type="range"
-                  min={60}
-                  max={200}
+                  min={40}
+                  max={500}
                   step={5}
                   disabled={!highPassEnabled}
                   value={highPassHz}
@@ -1167,20 +1354,20 @@ export const AdvancedAudioModal: React.FC = () => {
                   }
                   className="w-full h-1.5 bg-[#222630] rounded appearance-none cursor-pointer accent-[#38BDF8] disabled:opacity-40"
                 />
-                <div className="flex items-center gap-1.5 pt-1">
-                  {[60, 80, 120, 180].map((hz) => (
+                <div className="flex items-center gap-1 pt-0.5">
+                  {[60, 80, 120, 180, 300].map((hz) => (
                     <button
                       key={hz}
                       onClick={() =>
                         patchProcessing({ highPassEnabled: true, highPassHz: hz })
                       }
-                      className={`flex-1 py-0.5 rounded text-[10px] font-mono border cursor-pointer transition-colors ${
+                      className={`flex-1 py-0.5 rounded text-[9px] font-mono border cursor-pointer transition-colors ${
                         highPassEnabled && Math.round(highPassHz) === hz
                           ? 'bg-[#38BDF8]/15 border-[#38BDF8]/40 text-[#38BDF8]'
                           : 'bg-[#171A23] border-[#252A38] text-[#8A92A6] hover:text-white'
                       }`}
                     >
-                      {hz} Hz
+                      {hz}
                     </button>
                   ))}
                 </div>
@@ -1188,9 +1375,9 @@ export const AdvancedAudioModal: React.FC = () => {
             </div>
 
             {/* 3. Dynamics & Output Ceiling */}
-            <div className="rounded-xl bg-[#0D0E12] border border-[#222630] p-3.5 space-y-3">
+            <div className="rounded-lg bg-[#0D0E12] border border-[#222630] p-2.5 space-y-2">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-[#F0F3F8]">
+                <span className="text-[11px] font-bold text-[#F0F3F8]">
                   3. Dynamics &amp; Output Ceiling
                 </span>
                 <label className="relative inline-flex items-center cursor-pointer">
@@ -1210,9 +1397,9 @@ export const AdvancedAudioModal: React.FC = () => {
                 </label>
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-[#8A92A6]">Compression Ratio</span>
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10px]">
+                  <span className="text-[#8A92A6]">Ratio</span>
                   <span className="font-mono font-bold text-[#F0F3F8]">
                     {compressorRatio.toFixed(1)}:1
                   </span>
@@ -1234,58 +1421,60 @@ export const AdvancedAudioModal: React.FC = () => {
                 />
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-[#8A92A6]">Limiter Ceiling (Export Guard)</span>
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10px]">
+                  <span className="text-[#8A92A6]">Limiter Ceiling</span>
                   <span className="font-mono font-bold text-[#10B981]">
                     {ceilingDb.toFixed(1)} dBFS
                   </span>
                 </div>
-                <input
-                  type="range"
-                  min={-3.0}
-                  max={-0.5}
-                  step={0.1}
-                  disabled={!dynamicsEnabled}
-                  value={ceilingDb}
-                  onChange={(e) =>
-                    patchProcessing({
-                      dynamicsEnabled: true,
-                      ceilingDb: Number(e.target.value),
-                    })
-                  }
-                  className="w-full h-1.5 bg-[#222630] rounded appearance-none cursor-pointer accent-[#10B981] disabled:opacity-40"
-                />
-                <div className="flex items-center gap-1.5">
-                  {[-3.0, -2.0, -1.0].map((ceil) => (
-                    <button
-                      key={ceil}
-                      onClick={() =>
-                        patchProcessing({ dynamicsEnabled: true, ceilingDb: ceil })
-                      }
-                      className={`flex-1 py-0.5 rounded text-[10px] font-mono border cursor-pointer transition-colors ${
-                        dynamicsEnabled && Math.abs(ceilingDb - ceil) < 0.05
-                          ? 'bg-[#10B981]/15 border-[#10B981]/40 text-[#10B981]'
-                          : 'bg-[#171A23] border-[#252A38] text-[#8A92A6] hover:text-white'
-                      }`}
-                    >
-                      {ceil.toFixed(1)} dB
-                    </button>
-                  ))}
+                <div className="flex items-center gap-2">
+                  <input
+                    type="range"
+                    min={-3.0}
+                    max={-0.5}
+                    step={0.1}
+                    disabled={!dynamicsEnabled}
+                    value={ceilingDb}
+                    onChange={(e) =>
+                      patchProcessing({
+                        dynamicsEnabled: true,
+                        ceilingDb: Number(e.target.value),
+                      })
+                    }
+                    className="flex-1 h-1.5 bg-[#222630] rounded appearance-none cursor-pointer accent-[#10B981] disabled:opacity-40"
+                  />
+                  <div className="flex items-center gap-1 shrink-0">
+                    {[-3.0, -2.0, -1.0].map((ceil) => (
+                      <button
+                        key={ceil}
+                        onClick={() =>
+                          patchProcessing({ dynamicsEnabled: true, ceilingDb: ceil })
+                        }
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-mono border cursor-pointer transition-colors ${
+                          dynamicsEnabled && Math.abs(ceilingDb - ceil) < 0.05
+                            ? 'bg-[#10B981]/15 border-[#10B981]/40 text-[#10B981]'
+                            : 'bg-[#171A23] border-[#252A38] text-[#8A92A6] hover:text-white'
+                        }`}
+                      >
+                        {ceil.toFixed(0)}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
             </div>
 
             {/* 4. 3-Band EQ (Bass / Mid / Treble) & Stereo Pan */}
-            <div className="rounded-xl bg-[#0D0E12] border border-[#222630] p-3.5 space-y-3 md:col-span-2">
+            <div className="rounded-lg bg-[#0D0E12] border border-[#222630] p-2.5 space-y-2 md:col-span-2">
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-xs font-bold text-[#F0F3F8]">
-                  4. 3-Band Tone EQ (Bass / Mid / Treble) &amp; Stereo Pan
+                <span className="text-[11px] font-bold text-[#F0F3F8]">
+                  4. 3-Band Tone EQ &amp; Stereo Pan
                 </span>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1">
                   <button
                     onClick={() => handleApplyEqPreset(0, 0, 0)}
-                    className={`px-2 py-0.5 rounded text-[10px] font-semibold border cursor-pointer ${
+                    className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border cursor-pointer ${
                       bassGain === 0 && midGain === 0 && trebleGain === 0
                         ? 'bg-[#38BDF8]/15 border-[#38BDF8]/40 text-[#38BDF8]'
                         : 'bg-[#171A23] border-[#252A38] text-[#8A92A6] hover:text-white'
@@ -1295,30 +1484,30 @@ export const AdvancedAudioModal: React.FC = () => {
                   </button>
                   <button
                     onClick={() => handleApplyEqPreset(-2.0, 2.5, 3.5)}
-                    className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#171A23] border border-[#252A38] text-[#8A92A6] hover:text-[#38BDF8] cursor-pointer"
+                    className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-[#171A23] border border-[#252A38] text-[#8A92A6] hover:text-[#38BDF8] cursor-pointer"
                   >
                     Vocal
                   </button>
                   <button
                     onClick={() => handleApplyEqPreset(4.5, 0, -1.0)}
-                    className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#171A23] border border-[#252A38] text-[#8A92A6] hover:text-[#38BDF8] cursor-pointer"
+                    className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-[#171A23] border border-[#252A38] text-[#8A92A6] hover:text-[#38BDF8] cursor-pointer"
                   >
                     Bass+
                   </button>
                   <button
                     onClick={() => handleApplyEqPreset(2.0, 3.0, -3.0)}
-                    className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#171A23] border border-[#252A38] text-[#8A92A6] hover:text-[#38BDF8] cursor-pointer"
+                    className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-[#171A23] border border-[#252A38] text-[#8A92A6] hover:text-[#38BDF8] cursor-pointer"
                   >
                     Warm Radio
                   </button>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
                 {/* Bass 100Hz */}
                 <div className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-[#8A92A6]">Bass (100 Hz)</span>
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="text-[#8A92A6]">Bass (100Hz)</span>
                     <span className="font-mono font-bold text-[#F0F3F8]">
                       {bassGain > 0 ? `+${bassGain.toFixed(1)}` : bassGain.toFixed(1)} dB
                     </span>
@@ -1336,8 +1525,8 @@ export const AdvancedAudioModal: React.FC = () => {
 
                 {/* Mid 1kHz */}
                 <div className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-[#8A92A6]">Mid (1.0 kHz)</span>
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="text-[#8A92A6]">Mid (1kHz)</span>
                     <span className="font-mono font-bold text-[#F0F3F8]">
                       {midGain > 0 ? `+${midGain.toFixed(1)}` : midGain.toFixed(1)} dB
                     </span>
@@ -1355,8 +1544,8 @@ export const AdvancedAudioModal: React.FC = () => {
 
                 {/* Treble 8kHz */}
                 <div className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-[#8A92A6]">Treble (8.0 kHz)</span>
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="text-[#8A92A6]">Treble (8kHz)</span>
                     <span className="font-mono font-bold text-[#F0F3F8]">
                       {trebleGain > 0 ? `+${trebleGain.toFixed(1)}` : trebleGain.toFixed(1)} dB
                     </span>
@@ -1374,8 +1563,8 @@ export const AdvancedAudioModal: React.FC = () => {
 
                 {/* Stereo Pan */}
                 <div className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-[#8A92A6]">Stereo Pan</span>
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="text-[#8A92A6]">Pan</span>
                     <button
                       onClick={() => patchProcessing({ pan: 0 })}
                       className="font-mono font-bold text-[#38BDF8] cursor-pointer"
@@ -1403,97 +1592,137 @@ export const AdvancedAudioModal: React.FC = () => {
           </div>
 
           {/* 5. 32-Bit Float Pipeline Guardrails */}
-          <div className="rounded-xl bg-[#0D0E12] border border-[#222630] p-3.5 space-y-2.5">
+          <div className="rounded-lg bg-[#0D0E12] border border-[#222630] p-2.5 space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-[#F0F3F8] flex items-center gap-1.5">
-                <Sparkles size={13} className="text-[#38BDF8]" />
+              <span className="text-[11px] font-bold text-[#F0F3F8] flex items-center gap-1.5">
+                <Sparkles size={12} className="text-[#38BDF8]" />
                 <span>5. 32-Bit Float Pipeline Guardrails</span>
               </span>
               <button
                 onClick={() => {
-                  setIsAdvancedAudioModalOpen(false);
+                  handleCancelModal();
                   setIsNoiseModalOpen(true, targetClip!.id);
                 }}
-                className="text-[11px] font-semibold text-[#38BDF8] hover:underline cursor-pointer"
+                className="text-[10px] font-semibold text-[#38BDF8] hover:underline cursor-pointer"
               >
                 Open Spectral Denoise Studio
               </button>
             </div>
 
-            {/* Spectral Denoise Intermediate WAV Mode */}
-            <div
-              className={`rounded-lg border p-2.5 flex items-start justify-between gap-3 ${
-                isDenoiseFloatRisk
-                  ? 'bg-amber-500/10 border-amber-500/40'
-                  : 'bg-[#141720] border-[#242936]'
-              }`}
-            >
-              <div className="space-y-1">
-                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#F0F3F8]">
-                  {isDenoiseFloatRisk ? (
-                    <AlertTriangle size={13} className="text-amber-400 shrink-0" />
-                  ) : (
-                    <CheckCircle2 size={13} className="text-[#38BDF8] shrink-0" />
-                  )}
-                  <span>
-                    Spectral Denoise WAV Precision ({denoiseUseFloat32 ? 'pcm_f32le' : 'pcm_s16le'})
-                  </span>
-                </div>
-                <p className="text-[10px] text-[#94A3B8] leading-relaxed">
-                  {denoiseUseFloat32
-                    ? 'Baked Spectral Denoise writes 32-bit IEEE float WAV (pcm_f32le), preserving >0 dBFS peaks during denoising. Still attenuate Gain below 0 dBFS before final export.'
-                    : 'Fallback 16-bit integer WAV (pcm_s16le) clamps any un-attenuated >0 dBFS peaks during offline denoise. Enable 32-bit float denoise or lower Gain below 0 dBFS first.'}
-                  {isRebakingDenoise ? ' Updating denoised cache...' : ''}
-                </p>
-              </div>
-
-              <label className="relative inline-flex items-center cursor-pointer shrink-0 mt-0.5">
-                <input
-                  type="checkbox"
-                  checked={denoiseUseFloat32}
-                  disabled={isRebakingDenoise}
-                  onChange={(e) => handleRebakeDenoiseWithMode(e.target.checked)}
-                  className="sr-only peer"
-                />
-                <div className="w-8 h-4 bg-[#222630] rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-3 after:w-3.5 after:transition-all peer-checked:bg-[#38BDF8]" />
-              </label>
-            </div>
-
-            {/* Final Export AAC Reminder */}
-            <div
-              className={`rounded-lg border p-2.5 flex items-center justify-between gap-3 ${
-                headroom.isSafeForAac
-                  ? 'bg-[#10B981]/10 border-[#10B981]/35'
-                  : 'bg-red-500/10 border-red-500/40'
-              }`}
-            >
-              <div className="flex items-start gap-2">
-                {headroom.isSafeForAac ? (
-                  <ShieldCheck size={15} className="text-[#10B981] shrink-0 mt-0.5" />
-                ) : (
-                  <AlertCircle size={15} className="text-red-400 shrink-0 mt-0.5" />
-                )}
-                <div className="space-y-0.5">
-                  <div className="text-[11px] font-semibold text-[#F0F3F8]">
-                    {headroom.isSafeForAac
-                      ? 'AAC Export Headroom Safe (<= 0 dBFS)'
-                      : 'AAC Export Clipping Warning (> 0 dBFS)'}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              {/* Spectral Denoise Intermediate WAV Mode */}
+              <div
+                className={`rounded-md border p-2 flex items-start justify-between gap-2 ${
+                  isDenoiseFloatRisk
+                    ? 'bg-amber-500/10 border-amber-500/40'
+                    : 'bg-[#141720] border-[#242936]'
+                }`}
+              >
+                <div className="space-y-0.5 min-w-0">
+                  <div className="flex items-center gap-1 text-[10px] font-semibold text-[#F0F3F8]">
+                    {isDenoiseFloatRisk ? (
+                      <AlertTriangle size={11} className="text-amber-400 shrink-0" />
+                    ) : (
+                      <CheckCircle2 size={11} className="text-[#38BDF8] shrink-0" />
+                    )}
+                    <span className="truncate">
+                      Denoise WAV ({denoiseUseFloat32 ? 'pcm_f32le' : 'pcm_s16le'})
+                    </span>
                   </div>
-                  <p className="text-[10px] text-[#94A3B8]">
-                    Timeline exports encode audio to AAC (`-c:a aac`). Any peaks remaining above `0 dBFS` after Gain &amp; Limiter will clip on export.
+                  <p className="text-[9px] text-[#94A3B8] leading-snug">
+                    {denoiseUseFloat32
+                      ? 'Preserves >0 dBFS float peaks during offline denoise.'
+                      : '16-bit WAV clamps >0 dBFS peaks during offline denoise.'}
                   </p>
                 </div>
+
+                <label className="relative inline-flex items-center cursor-pointer shrink-0 mt-0.5">
+                  <input
+                    type="checkbox"
+                    checked={denoiseUseFloat32}
+                    disabled={isApplying}
+                    onChange={(e) => patchProcessing({ denoiseUseFloat32: e.target.checked })}
+                    className="sr-only peer"
+                  />
+                  <div className="w-7 h-3.5 bg-[#222630] rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-2.5 after:w-3 after:transition-all peer-checked:bg-[#38BDF8]" />
+                </label>
               </div>
 
-              {!headroom.isSafeForAac && headroom.recommendedGainDbToMinusOne !== null && (
-                <button
-                  onClick={() => handleGainChange(headroom.recommendedGainDbToMinusOne!)}
-                  className="px-2.5 py-1 rounded text-[10px] font-bold bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-red-200 shrink-0 cursor-pointer"
-                >
-                  Fix for Export
-                </button>
-              )}
+              {/* Final Export AAC Reminder */}
+              <div
+                className={`rounded-md border p-2 flex items-center justify-between gap-2 ${
+                  headroom.isSafeForAac
+                    ? 'bg-[#10B981]/10 border-[#10B981]/35'
+                    : 'bg-red-500/10 border-red-500/40'
+                }`}
+              >
+                <div className="flex items-start gap-1.5 min-w-0">
+                  {headroom.isSafeForAac ? (
+                    <ShieldCheck size={13} className="text-[#10B981] shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertCircle size={13} className="text-red-400 shrink-0 mt-0.5" />
+                  )}
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="text-[10px] font-semibold text-[#F0F3F8] truncate">
+                      {headroom.isSafeForAac
+                        ? 'AAC Export Safe (<= 0 dBFS)'
+                        : 'AAC Clipping Warning (> 0 dBFS)'}
+                    </div>
+                    <p className="text-[9px] text-[#94A3B8] leading-snug">
+                      Final export encodes to AAC; peaks must stay &lt;= 0 dBFS.
+                    </p>
+                  </div>
+                </div>
+
+                {!headroom.isSafeForAac && headroom.recommendedGainDbToMinusOne !== null && (
+                  <button
+                    onClick={() => handleGainChange(headroom.recommendedGainDbToMinusOne!)}
+                    className="px-2 py-0.5 rounded text-[9px] font-bold bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-red-200 shrink-0 cursor-pointer"
+                  >
+                    Fix
+                  </button>
+                )}
+              </div>
             </div>
+          </div>
+        </div>
+
+        {/* Compact Footer with Cancel & Apply */}
+        <div className="px-4 py-2.5 bg-[#0D0F14] border-t border-[#222630] flex items-center justify-between gap-2 shrink-0">
+          <span className="text-[10px] font-mono text-[#8A92A6]">
+            {hasPendingChanges
+              ? 'Previewing draft changes — click Apply to update clip'
+              : 'Matches original clip'}
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleResetAdvanced}
+              className="px-2.5 py-1 rounded-md text-[11px] font-medium bg-[#181B23] hover:bg-[#222632] text-[#94A3B8] hover:text-white border border-[#262B38] transition-colors cursor-pointer"
+            >
+              Reset
+            </button>
+            <button
+              type="button"
+              onClick={handleCancelModal}
+              className="px-3 py-1 rounded-md text-[11px] font-medium bg-[#181B23] hover:bg-[#222632] text-[#CBD5E1] border border-[#262B38] transition-colors cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={isApplying || !hasPendingChanges}
+              onClick={handleApplyChanges}
+              className={`px-3.5 py-1 rounded-md text-[11px] font-bold flex items-center gap-1.5 border transition-colors ${
+                hasPendingChanges && !isApplying
+                  ? 'bg-[#10B981] hover:bg-[#059669] border-[#10B981] text-[#090D12] cursor-pointer shadow-xs'
+                  : 'bg-[#181D26] border-[#252B38] text-[#64748B] cursor-not-allowed'
+              }`}
+              title="Apply changes to audio clip"
+            >
+              <Check size={12} />
+              <span>{isApplying ? 'Applying...' : 'Apply'}</span>
+            </button>
           </div>
         </div>
       </div>

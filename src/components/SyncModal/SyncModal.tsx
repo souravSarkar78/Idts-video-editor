@@ -272,7 +272,7 @@ export const SyncModal: React.FC = () => {
   const [localPlacementMode, setLocalPlacementMode] = useState<'compact' | 'absolute' | 'capped'>(
     syncPlacementMode || 'compact'
   );
-  const [localGapCushion, setLocalGapCushion] = useState<number>(syncGapCushionSec ?? 1.0);
+  const [localGapCushion, setLocalGapCushion] = useState<number>(syncGapCushionSec ?? 0);
 
   const effectiveRefId = useMemo(() => {
     return tracks.some((t) => t.id === referenceTrackId) ? referenceTrackId : (tracks[0]?.id || '');

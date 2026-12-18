@@ -192,3 +192,96 @@ pub fn extract_audio_peaks(file_path: &str, points_per_sec: usize) -> Result<Vec
 pub fn get_waveform_data(path: String) -> Result<Vec<f32>, String> {
     extract_audio_peaks(&path, 25)
 }
+
+/// Extracts and caches an uncompressed float32 WAV preview for video containers
+/// or oversized raw audio files so Web Audio DSP (HPF, EQ, Pan, Dynamics) works
+/// uniformly across all media types without HTML5 `<video>` CORS zeroing.
+pub fn extract_dsp_preview_audio_file(file_path: &str) -> Result<String, String> {
+    if file_path.is_empty() {
+        return Err("Empty media file path".to_string());
+    }
+    let src_path = Path::new(file_path);
+    if !src_path.exists() {
+        return Err(format!("Media file does not exist: {}", file_path));
+    }
+
+    let meta = std::fs::metadata(src_path)
+        .map_err(|e| format!("Failed to stat media file '{}': {}", file_path, e))?;
+
+    let cache_dir = crate::engine::thumbnail::get_preview_cache_dir();
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let hash_val = compute_audio_hash(file_path, 44100);
+    let out_wav = cache_dir.join(format!("dsp_preview_{:016x}.wav", hash_val));
+
+    if let Ok(existing) = std::fs::metadata(&out_wav) {
+        if existing.len() > 64 {
+            return Ok(out_wav.to_string_lossy().into_owned());
+        }
+    }
+
+    let ffmpeg_bin = find_ffmpeg_executable()
+        .ok_or_else(|| "Could not locate sidecar FFmpeg binary".to_string())?;
+
+    let tmp_wav = cache_dir.join(format!("dsp_preview_{:016x}.tmp.wav", hash_val));
+    let _ = std::fs::remove_file(&tmp_wav);
+
+    // Downmix very large audio files to mono 32kHz float WAV to stay under in-memory decode cap
+    let use_compact_stream = meta.len() > 380 * 1024 * 1024;
+    let ar = if use_compact_stream { "32000" } else { "44100" };
+    let ac = if use_compact_stream { "1" } else { "2" };
+
+    let mut cmd = StdCommand::new(&ffmpeg_bin);
+    cmd.args([
+        "-v",
+        "error",
+        "-y",
+        "-i",
+        file_path,
+        "-vn",
+        "-ac",
+        ac,
+        "-ar",
+        ar,
+        "-c:a",
+        "pcm_f32le",
+        &tmp_wav.to_string_lossy(),
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn ffmpeg for audio DSP preview: {}", e))?;
+    let pid = child.id();
+    crate::engine::process_manager::register_process(pid, "ffmpeg dsp preview audio extract");
+
+    let output = child.wait_with_output();
+    crate::engine::process_manager::unregister_process(pid);
+
+    let output = output.map_err(|e| format!("FFmpeg DSP preview wait failed: {}", e))?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&tmp_wav);
+        let stderr_txt = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "No extractable audio track in '{}' ({})",
+            file_path,
+            stderr_txt.trim()
+        ));
+    }
+
+    if std::fs::rename(&tmp_wav, &out_wav).is_err() {
+        if let Err(copy_err) = std::fs::copy(&tmp_wav, &out_wav) {
+            let _ = std::fs::remove_file(&tmp_wav);
+            return Err(format!("Failed to persist DSP preview WAV: {}", copy_err));
+        }
+        let _ = std::fs::remove_file(&tmp_wav);
+    }
+
+    Ok(out_wav.to_string_lossy().into_owned())
+}

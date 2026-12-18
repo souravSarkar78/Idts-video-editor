@@ -17,7 +17,8 @@ import { ClipAudioWaveform } from './ClipAudioWaveform';
 import { ClipVideoFilmstrip } from './ClipVideoFilmstrip';
 import { formatTimecode } from '../../utils/timecode';
 import { getNearestCachedFrame } from '../../utils/frameCacheService';
-import { useTimelineStore } from '../../store/timelineStore';
+import { resolveClipVideoFadeParams, useTimelineStore } from '../../store/timelineStore';
+import { evalAudioFadeGain } from '../../utils/audioMastering';
 import {
   analyzeWaveformHeadroom,
   getClipFloatAudioInfo,
@@ -37,6 +38,7 @@ export interface TimelineClipProps {
   isDragging: boolean;
   isExternalDragging: boolean;
   edgeDragMode: 'trim' | 'stretch';
+  cursorMode?: 'move' | 'select';
   isStabilizationAnalyzing?: number;
   visibleTimeRange?: { startSec: number; endSec: number };
   onSelectClip: (clipId: string, shiftKey?: boolean) => void;
@@ -78,6 +80,7 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
     isDragging,
     isExternalDragging,
     edgeDragMode,
+    cursorMode = 'move',
     isStabilizationAnalyzing,
     visibleTimeRange,
     onSelectClip,
@@ -103,7 +106,15 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
 
     const clipWaveformPeaks = useTimelineStore((state) => state.waveformData[clip.filePath]);
     const setIsAdvancedAudioModalOpen = useTimelineStore((state) => state.setIsAdvancedAudioModalOpen);
+    const setClipAudioFades = useTimelineStore((state) => state.setClipAudioFades);
+    const setClipVideoFades = useTimelineStore((state) => state.setClipVideoFades);
+    const pushHistory = useTimelineStore((state) => state.pushHistory);
     const [, setFloatDetectRev] = React.useState(0);
+    const [activeFadeDrag, setActiveFadeDrag] = React.useState<{
+      domain: 'audio' | 'video';
+      side: 'in' | 'out';
+      seconds: number;
+    } | null>(null);
 
     React.useEffect(() => {
       return subscribeRuntimeFloatDetection(() => setFloatDetectRev((r) => r + 1));
@@ -112,6 +123,255 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
     const floatAudioInfo = getClipFloatAudioInfo(clip, null, clipWaveformPeaks);
     const ap = clip.audioProcessing;
     const clipVolDb = clip.volumeDb ?? ap?.gainDb ?? 0;
+    const rawFadeInSec = Math.max(0, ap?.fadeInSeconds ?? 0);
+    const rawFadeOutSec = Math.max(0, ap?.fadeOutSeconds ?? 0);
+    const fadeSum = rawFadeInSec + rawFadeOutSec;
+    const fadeInSeconds = fadeSum > durSec && fadeSum > 0 ? (rawFadeInSec * durSec) / fadeSum : rawFadeInSec;
+    const fadeOutSeconds = fadeSum > durSec && fadeSum > 0 ? (rawFadeOutSec * durSec) / fadeSum : rawFadeOutSec;
+    const fadeInCurve = ap?.fadeInCurve || 'linear';
+    const fadeOutCurve = ap?.fadeOutCurve || 'linear';
+
+    const videoFadeMeta = resolveClipVideoFadeParams(clip);
+    const videoFadeInSeconds = videoFadeMeta.fadeInSeconds;
+    const videoFadeOutSeconds = videoFadeMeta.fadeOutSeconds;
+    const videoFadeInCurve = videoFadeMeta.fadeInCurve;
+    const videoFadeOutCurve = videoFadeMeta.fadeOutCurve;
+
+    const startFadeHandleDrag = (
+      e: React.MouseEvent,
+      domain: 'audio' | 'video',
+      side: 'in' | 'out'
+    ) => {
+      if (track.locked || track.isLocked) return;
+      e.stopPropagation();
+      e.preventDefault();
+      pushHistory();
+
+      const startX = e.clientX;
+      const curIn = domain === 'audio' ? fadeInSeconds : videoFadeInSeconds;
+      const curOut = domain === 'audio' ? fadeOutSeconds : videoFadeOutSeconds;
+      const initialSec = side === 'in' ? curIn : curOut;
+      const oppositeSec = side === 'in' ? curOut : curIn;
+      const maxAllowedSec = Math.max(0, durSec - oppositeSec);
+      setActiveFadeDrag({ domain, side, seconds: initialSec });
+
+      const onMove = (moveEvt: MouseEvent) => {
+        const deltaPx = side === 'in' ? moveEvt.clientX - startX : startX - moveEvt.clientX;
+        const deltaSec = deltaPx / Math.max(1, zoom);
+        const step = moveEvt.shiftKey ? 0.01 : 0.05;
+        const nextRaw = Math.max(0, Math.min(maxAllowedSec, initialSec + deltaSec));
+        const snapped = nextRaw < 0.04 ? 0 : Math.min(maxAllowedSec, Math.round(nextRaw / step) * step);
+        const finalSec = Number(snapped.toFixed(2));
+        setActiveFadeDrag({ domain, side, seconds: finalSec });
+
+        if (domain === 'audio') {
+          setClipAudioFades(
+            clip.id,
+            side === 'in'
+              ? { fadeInSeconds: finalSec, fadeInCurve }
+              : { fadeOutSeconds: finalSec, fadeOutCurve }
+          );
+        } else {
+          setClipVideoFades(
+            clip.id,
+            side === 'in'
+              ? { videoFadeInSeconds: finalSec, videoFadeInCurve }
+              : { videoFadeOutSeconds: finalSec, videoFadeOutCurve },
+            false
+          );
+        }
+      };
+
+      const onUp = () => {
+        setActiveFadeDrag(null);
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    };
+
+    const resetCornerFade = (domain: 'audio' | 'video', side: 'in' | 'out') => {
+      if (track.locked || track.isLocked) return;
+      pushHistory();
+      if (domain === 'audio') {
+        setClipAudioFades(clip.id, side === 'in' ? { fadeInSeconds: 0 } : { fadeOutSeconds: 0 });
+      } else {
+        setClipVideoFades(
+          clip.id,
+          side === 'in' ? { videoFadeInSeconds: 0 } : { videoFadeOutSeconds: 0 },
+          false
+        );
+      }
+    };
+
+    const renderFadeCornerHandles = (
+      domain: 'audio' | 'video' = 'audio',
+      drawCurveOverlay = false
+    ) => {
+      if (widthPx < 24) return null;
+      const inSec = domain === 'audio' ? fadeInSeconds : videoFadeInSeconds;
+      const outSec = domain === 'audio' ? fadeOutSeconds : videoFadeOutSeconds;
+      const inCurve = domain === 'audio' ? fadeInCurve : videoFadeInCurve;
+      const outCurve = domain === 'audio' ? fadeOutCurve : videoFadeOutCurve;
+      const accentHex = domain === 'audio' ? '#F59E0B' : '#38BDF8';
+      const labelPrefix = domain === 'audio' ? 'Fade' : 'Opacity';
+
+      const fadeInPx = Math.max(0, Math.min(widthPx - 12, (inSec / Math.max(0.05, durSec)) * widthPx));
+      const fadeOutPx = Math.max(0, Math.min(widthPx - 12, (outSec / Math.max(0.05, durSec)) * widthPx));
+      const handleLeftPx = inSec > 0.01 ? Math.max(0, fadeInPx - 6) : 0;
+      const handleRightPx = outSec > 0.01 ? Math.max(0, fadeOutPx - 6) : 0;
+      const isDraggingIn = activeFadeDrag?.domain === domain && activeFadeDrag?.side === 'in';
+      const isDraggingOut = activeFadeDrag?.domain === domain && activeFadeDrag?.side === 'out';
+
+      // Optional normalized SVG fade curve overlay (used on video filmstrip panels)
+      let svgInLine = '';
+      let svgInWedge = '';
+      let svgOutLine = '';
+      let svgOutWedge = '';
+      if (drawCurveOverlay) {
+        const vbW = Math.max(1, widthPx);
+        const vbH = 100;
+        if (fadeInPx > 1.5) {
+          const steps = inCurve === 'linear' ? 1 : 20;
+          const pts: Array<{ x: number; y: number }> = [];
+          for (let i = 0; i <= steps; i++) {
+            const u = i / steps;
+            pts.push({ x: u * fadeInPx, y: vbH * (1 - evalAudioFadeGain(u, inCurve)) });
+          }
+          svgInLine = pts.map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
+          svgInWedge = `M 0 0 L ${fadeInPx.toFixed(1)} 0 ${pts.slice().reverse().map((p) => `L ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ')} Z`;
+        }
+        if (fadeOutPx > 1.5) {
+          const xStart = Math.max(0, vbW - fadeOutPx);
+          const steps = outCurve === 'linear' ? 1 : 20;
+          const pts: Array<{ x: number; y: number }> = [];
+          for (let i = 0; i <= steps; i++) {
+            const s = i / steps;
+            pts.push({ x: xStart + s * fadeOutPx, y: vbH * (1 - evalAudioFadeGain(1 - s, outCurve)) });
+          }
+          svgOutLine = pts.map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
+          svgOutWedge = `M ${xStart.toFixed(1)} 0 L ${vbW.toFixed(1)} 0 ${pts.slice().reverse().map((p) => `L ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ')} Z`;
+        }
+      }
+
+      return (
+        <>
+          {drawCurveOverlay && (svgInLine || svgOutLine) && (
+            <svg
+              viewBox={`0 0 ${Math.max(1, widthPx)} 100`}
+              preserveAspectRatio="none"
+              className="absolute inset-0 w-full h-full z-20 pointer-events-none"
+            >
+              {svgInWedge && <path d={svgInWedge} fill="rgba(7, 9, 14, 0.58)" />}
+              {svgInLine && (
+                <path
+                  d={svgInLine}
+                  fill="none"
+                  stroke={accentHex}
+                  strokeWidth="2"
+                  vectorEffect="non-scaling-stroke"
+                  strokeLinecap="round"
+                />
+              )}
+              {svgOutWedge && <path d={svgOutWedge} fill="rgba(7, 9, 14, 0.58)" />}
+              {svgOutLine && (
+                <path
+                  d={svgOutLine}
+                  fill="none"
+                  stroke={accentHex}
+                  strokeWidth="2"
+                  vectorEffect="non-scaling-stroke"
+                  strokeLinecap="round"
+                />
+              )}
+            </svg>
+          )}
+
+          {/* Top-Left Fade In Corner Handle */}
+          <div
+            onMouseDown={(e) => startFadeHandleDrag(e, domain, 'in')}
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              resetCornerFade(domain, 'in');
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              resetCornerFade(domain, 'in');
+            }}
+            style={{ left: `${handleLeftPx}px` }}
+            title={`Drag horizontally to set ${labelPrefix} In (${inSec.toFixed(2)}s · ${inCurve})\nDouble-click or Right-click to reset`}
+            className={`absolute top-0 z-[60] w-4 h-4 p-0.5 flex items-start justify-start cursor-ew-resize pointer-events-auto transition-opacity ${
+              inSec > 0.01 || isDraggingIn ? 'opacity-100' : 'opacity-55 group-hover:opacity-100'
+            }`}
+          >
+            <svg viewBox="0 0 12 12" className="w-3 h-3 drop-shadow pointer-events-none">
+              <polygon
+                points="0,0 11,0 0,11"
+                fill={inSec > 0.01 || isDraggingIn ? accentHex : '#94A3B8'}
+                stroke="#0B0E14"
+                strokeWidth="1"
+              />
+            </svg>
+          </div>
+
+          {/* Top-Right Fade Out Corner Handle */}
+          <div
+            onMouseDown={(e) => startFadeHandleDrag(e, domain, 'out')}
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              resetCornerFade(domain, 'out');
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              resetCornerFade(domain, 'out');
+            }}
+            style={{ right: `${handleRightPx}px` }}
+            title={`Drag horizontally to set ${labelPrefix} Out (${outSec.toFixed(2)}s · ${outCurve})\nDouble-click or Right-click to reset`}
+            className={`absolute top-0 z-[60] w-4 h-4 p-0.5 flex items-start justify-end cursor-ew-resize pointer-events-auto transition-opacity ${
+              outSec > 0.01 || isDraggingOut ? 'opacity-100' : 'opacity-55 group-hover:opacity-100'
+            }`}
+          >
+            <svg viewBox="0 0 12 12" className="w-3 h-3 drop-shadow pointer-events-none">
+              <polygon
+                points="1,0 12,0 12,11"
+                fill={outSec > 0.01 || isDraggingOut ? accentHex : '#94A3B8'}
+                stroke="#0B0E14"
+                strokeWidth="1"
+              />
+            </svg>
+          </div>
+
+          {/* Live Fade Drag Readout Pill */}
+          {activeFadeDrag?.domain === domain && (
+            <div
+              style={
+                activeFadeDrag.side === 'in'
+                  ? {
+                      left: `${Math.max(4, handleLeftPx + 14)}px`,
+                      borderColor: `${accentHex}B3`,
+                      color: accentHex,
+                    }
+                  : {
+                      right: `${Math.max(4, handleRightPx + 14)}px`,
+                      borderColor: `${accentHex}B3`,
+                      color: accentHex,
+                    }
+              }
+              className="absolute top-1 z-50 px-1.5 py-0.5 rounded bg-[#0B0E14]/95 border text-[9px] font-mono font-bold shadow-lg pointer-events-none whitespace-nowrap"
+            >
+              {labelPrefix} {activeFadeDrag.side === 'in' ? 'In' : 'Out'}:{' '}
+              {activeFadeDrag.seconds.toFixed(2)}s
+            </div>
+          )}
+        </>
+      );
+    };
     const headroomAnalysis = analyzeWaveformHeadroom(
       clipWaveformPeaks,
       clipVolDb,
@@ -185,6 +445,10 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
           });
         }}
         onMouseDown={(e) => {
+          // In Box-Select mode, let left-click bubble up to tracksContainerRef so marquee selection can start anywhere on clips
+          if (cursorMode === 'select' && e.button === 0) {
+            return;
+          }
           e.stopPropagation();
           if (e.button === 0) {
             if (e.shiftKey) {
@@ -204,7 +468,9 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
           left: `${leftPx}px`,
           width: `${Math.max(widthPx, 24)}px`,
         }}
-        className={`absolute top-1 bottom-1 rounded cursor-grab active:cursor-grabbing select-none border shadow-sm group transition-[border-color,box-shadow,opacity] duration-150 ${
+        className={`absolute top-1 bottom-1 rounded ${
+          cursorMode === 'select' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'
+        } select-none border shadow-sm group transition-[border-color,box-shadow,opacity] duration-150 ${
           isExternalDragging ? 'pointer-events-none' : ''
         } ${
           isDragging
@@ -359,6 +625,7 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
                       )}
                     </div>
                   </div>
+                  {renderFadeCornerHandles('video', true)}
                 </div>
 
                 {/* Attached Audio Subtrack with White Oscillating Waveform */}
@@ -432,7 +699,13 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
                     highPassHz={ap?.highPassHz}
                     dynamicsEnabled={Boolean(ap?.dynamicsEnabled)}
                     ceilingDb={ap?.ceilingDb}
+                    fadeInSeconds={fadeInSeconds}
+                    fadeOutSeconds={fadeOutSeconds}
+                    fadeInCurve={fadeInCurve}
+                    fadeOutCurve={fadeOutCurve}
+                    cursorMode={cursorMode}
                   />
+                  {renderFadeCornerHandles()}
                 </div>
               </div>
             ) : (
@@ -502,6 +775,7 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
                     )}
                   </div>
                 </div>
+                {renderFadeCornerHandles('video', true)}
               </div>
             )
           ) : (
@@ -586,8 +860,14 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
                   highPassHz={ap?.highPassHz}
                   dynamicsEnabled={Boolean(ap?.dynamicsEnabled)}
                   ceilingDb={ap?.ceilingDb}
+                  fadeInSeconds={fadeInSeconds}
+                  fadeOutSeconds={fadeOutSeconds}
+                  fadeInCurve={fadeInCurve}
+                  fadeOutCurve={fadeOutCurve}
+                  cursorMode={cursorMode}
                 />
               </div>
+              {renderFadeCornerHandles()}
             </div>
           )}
 
@@ -813,6 +1093,10 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
       prevProps.clip.hasProxy === nextProps.clip.hasProxy &&
       prevProps.clip.stabilizationProfile === nextProps.clip.stabilizationProfile &&
       prevProps.clip.audioProcessing === nextProps.clip.audioProcessing &&
+      prevProps.clip.videoFadeInSeconds === nextProps.clip.videoFadeInSeconds &&
+      prevProps.clip.videoFadeOutSeconds === nextProps.clip.videoFadeOutSeconds &&
+      prevProps.clip.videoFadeInCurve === nextProps.clip.videoFadeInCurve &&
+      prevProps.clip.videoFadeOutCurve === nextProps.clip.videoFadeOutCurve &&
       prevProps.clip.metadata === nextProps.clip.metadata &&
       prevProps.isSelected === nextProps.isSelected &&
       prevProps.isDragging === nextProps.isDragging &&
@@ -820,6 +1104,7 @@ export const TimelineClip: React.FC<TimelineClipProps> = React.memo(
       prevProps.zoom === nextProps.zoom &&
       prevProps.trackHeight === nextProps.trackHeight &&
       prevProps.edgeDragMode === nextProps.edgeDragMode &&
+      prevProps.cursorMode === nextProps.cursorMode &&
       prevProps.color === nextProps.color &&
       prevProps.isStabilizationAnalyzing === nextProps.isStabilizationAnalyzing &&
       prevProps.visibleTimeRange === nextProps.visibleTimeRange &&

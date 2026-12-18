@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Download,
   X,
@@ -16,10 +16,15 @@ import {
   RotateCw,
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
-import { useTimelineStore, isTauri, tauriInvoke } from '../../store/timelineStore';
+import {
+  useTimelineStore,
+  isTauri,
+  tauriInvoke,
+  calculateTotalProjectDuration,
+} from '../../store/timelineStore';
 import { ExportConfig } from '../../types/ipc';
 
-  export type ResolutionOption = '1080p' | '2K' | '2.7K' | '4K' | '720p' | 'custom';
+export type ResolutionOption = '1080p' | '9_16_1080p' | '9_16_4k' | '2K' | '2.7K' | '4K' | '720p' | 'custom';
 
 export const ExportModal: React.FC = () => {
   const {
@@ -58,6 +63,23 @@ export const ExportModal: React.FC = () => {
   const [exportComplete, setExportComplete] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!isExportModalOpen) return;
+    const w = project.width || 1920;
+    const h = project.height || 1080;
+    setCustomWidth(w);
+    setCustomHeight(h);
+    setFps(project.fps || 30);
+    if (w === 1920 && h === 1080) setResolution('1080p');
+    else if (w === 1080 && h === 1920) setResolution('9_16_1080p');
+    else if (w === 2160 && h === 3840) setResolution('9_16_4k');
+    else if (w === 3840 && h === 2160) setResolution('4K');
+    else if (w === 2560 && h === 1440) setResolution('2K');
+    else if (w === 2704 && h === 1520) setResolution('2.7K');
+    else if (w === 1280 && h === 720) setResolution('720p');
+    else setResolution('custom');
+  }, [isExportModalOpen, project.width, project.height, project.fps]);
+
   const handleWidthChange = (newWidth: number) => {
     const validW = Math.max(0, Math.min(8192, newWidth));
     setCustomWidth(validW);
@@ -81,6 +103,16 @@ export const ExportModal: React.FC = () => {
   const handleSwapDimensions = () => {
     setCustomWidth(customHeight);
     setCustomHeight(customWidth);
+  };
+
+  const handleOpenExportFolder = async () => {
+    try {
+      if (isTauri) {
+        await tauriInvoke('reveal_in_explorer', { path: outputPath });
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.toString() || 'Could not open export folder');
+    }
   };
 
   if (!isExportModalOpen) return null;
@@ -156,6 +188,12 @@ export const ExportModal: React.FC = () => {
     if (resolution === '4K') {
       width = 3840;
       height = 2160;
+    } else if (resolution === '9_16_1080p') {
+      width = 1080;
+      height = 1920;
+    } else if (resolution === '9_16_4k') {
+      width = 2160;
+      height = 3840;
     } else if (resolution === '2.7K') {
       width = 2704;
       height = 1520;
@@ -166,8 +204,8 @@ export const ExportModal: React.FC = () => {
       width = 1280;
       height = 720;
     } else if (resolution === 'custom') {
-      width = Math.max(16, Math.min(8192, customWidth || 1920));
-      height = Math.max(16, Math.min(8192, customHeight || 1080));
+      width = Math.max(256, Math.min(8192, customWidth || 1920));
+      height = Math.max(256, Math.min(8192, customHeight || 1080));
     }
 
     // Ensure even pixel dimensions required by YUV420p video codecs
@@ -178,6 +216,7 @@ export const ExportModal: React.FC = () => {
       outputPath: outputPath.trim() || 'D:\\Programming-Projects\\video-editor\\Master_Render.mp4',
       width,
       height,
+      scalingMode: project.scalingMode || 'fit_letterbox',
       fps,
       codec,
       appliedLutPath: lutPath.trim() || undefined,
@@ -319,6 +358,12 @@ export const ExportModal: React.FC = () => {
                   if (val === '4K') {
                     setCustomWidth(3840);
                     setCustomHeight(2160);
+                  } else if (val === '9_16_1080p') {
+                    setCustomWidth(1080);
+                    setCustomHeight(1920);
+                  } else if (val === '9_16_4k') {
+                    setCustomWidth(2160);
+                    setCustomHeight(3840);
                   } else if (val === '2.7K') {
                     setCustomWidth(2704);
                     setCustomHeight(1520);
@@ -337,6 +382,8 @@ export const ExportModal: React.FC = () => {
                 className="bg-[#0D0E11] border border-[#222630] focus:border-[#38BDF8] rounded-lg px-3 py-2 text-xs font-mono text-[#F0F3F8] outline-none cursor-pointer"
               >
                 <option value="1080p">1080p FHD (1920 x 1080)</option>
+                <option value="9_16_1080p">9:16 Vertical FHD (1080 x 1920)</option>
+                <option value="9_16_4k">9:16 Vertical 4K (2160 x 3840)</option>
                 <option value="2K">2K QHD (2560 x 1440)</option>
                 <option value="2.7K">2.7K (2704 x 1520)</option>
                 <option value="4K">4K UHD (3840 x 2160)</option>
@@ -639,9 +686,22 @@ export const ExportModal: React.FC = () => {
 
               {/* Completion notification */}
               {exportComplete && (
-                <div className="flex items-center gap-2 text-xs font-semibold text-[#10B981] mt-1">
-                  <CheckCircle2 size={15} />
-                  <span>Render completed successfully! Output saved to disk.</span>
+                <div className="flex items-center justify-between gap-2 text-xs font-semibold text-[#10B981] mt-1">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <CheckCircle2 size={15} className="shrink-0" />
+                    <span className="truncate">Render completed successfully! Output saved to disk.</span>
+                  </div>
+                  {isTauri && (
+                    <button
+                      type="button"
+                      onClick={handleOpenExportFolder}
+                      className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#10B981]/15 hover:bg-[#10B981]/25 border border-[#10B981]/40 text-[#10B981] text-[11px] font-bold transition-colors shrink-0 cursor-pointer"
+                      title={`Reveal ${outputPath} in File Explorer`}
+                    >
+                      <FolderOpen size={12} />
+                      <span>Open Folder</span>
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -659,10 +719,22 @@ export const ExportModal: React.FC = () => {
         {/* Footer Actions */}
         <div className="h-14 bg-[#181B22] border-t border-[#222630] px-5 flex items-center justify-between shrink-0">
           <div className="text-[11px] font-mono text-[#64748B]">
-            Estimated duration: {((project.durationMs || 120000) / 1000).toFixed(1)}s
+            Estimated duration: {calculateTotalProjectDuration(tracks).toFixed(1)}s
           </div>
 
           <div className="flex items-center gap-2">
+            {exportComplete && isTauri && (
+              <button
+                type="button"
+                onClick={handleOpenExportFolder}
+                className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#10B981] hover:bg-[#34D399] text-[#0D0E11] text-xs font-bold transition-colors shadow-[0_0_12px_rgba(16,185,129,0.3)] cursor-pointer"
+                title={`Reveal ${outputPath} in File Explorer`}
+              >
+                <FolderOpen size={14} strokeWidth={2.5} />
+                <span>Open Export Folder</span>
+              </button>
+            )}
+
             <button
               onClick={handleClose}
               disabled={isExporting}

@@ -133,6 +133,71 @@ async fn open_folder_dialog() -> Result<Vec<String>, String> {
     .map_err(|e| format!("Folder dialog task failed: {}", e))?
 }
 
+/// Reveals an exported file or its parent folder in the native OS file manager
+#[tauri::command]
+fn reveal_in_explorer(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Export path is empty".to_string());
+    }
+    let target = Path::new(trimmed);
+
+    #[cfg(target_os = "windows")]
+    {
+        if target.exists() && target.is_file() {
+            let win_path = target.to_string_lossy().replace('/', "\\");
+            std::process::Command::new("explorer")
+                .args(["/select,", &win_path])
+                .spawn()
+                .map_err(|e| format!("Failed to open Explorer: {}", e))?;
+            return Ok(());
+        }
+        let dir = if target.is_dir() {
+            target.to_path_buf()
+        } else if let Some(parent) = target.parent() {
+            parent.to_path_buf()
+        } else {
+            return Err("Export folder path does not exist".to_string());
+        };
+        if !dir.exists() {
+            return Err(format!("Folder does not exist: {}", dir.display()));
+        }
+        let win_dir = dir.to_string_lossy().replace('/', "\\");
+        std::process::Command::new("explorer")
+            .arg(win_dir)
+            .spawn()
+            .map_err(|e| format!("Failed to open Explorer folder: {}", e))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if target.exists() && target.is_file() {
+            std::process::Command::new("open")
+                .args(["-R", trimmed])
+                .spawn()
+                .map_err(|e| format!("Failed to open Finder: {}", e))?;
+        } else {
+            let dir = if target.is_dir() { target } else { target.parent().unwrap_or(target) };
+            std::process::Command::new("open")
+                .arg(dir)
+                .spawn()
+                .map_err(|e| format!("Failed to open Finder: {}", e))?;
+        }
+        return Ok(());
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let dir = if target.is_dir() { target } else { target.parent().unwrap_or(target) };
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("Failed to open file manager: {}", e))?;
+        Ok(())
+    }
+}
+
 /// Prompts native Windows save file picker for video export destination
 #[tauri::command]
 fn save_file_dialog(default_path: Option<String>) -> Result<Option<String>, String> {
@@ -229,8 +294,12 @@ fn open_lut_dialog() -> Result<Option<String>, String> {
 
 /// Extracts a 16:9 downscaled preview frame at timestamp_sec and returns base64 data URI
 #[tauri::command]
-fn capture_preview_frame(source_path: String, timestamp_sec: f64) -> Result<String, String> {
-    crate::engine::thumbnail::capture_preview_frame(source_path, timestamp_sec)
+async fn capture_preview_frame(source_path: String, timestamp_sec: f64) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::engine::thumbnail::capture_preview_frame(source_path, timestamp_sec)
+    })
+    .await
+    .map_err(|e| format!("capture_preview_frame task failed: {}", e))?
 }
 
 /// Extracts a batch of timeline filmstrip frames asynchronously via bundled FFmpeg
@@ -426,11 +495,12 @@ fn load_preferences() -> Result<AppPreferences, String> {
 
 /// Saves the complete project schema as a `.idts` file
 #[tauri::command]
-fn save_project(path: String, project_data: ProjectData) -> Result<(), String> {
+fn save_project(path: String, mut project_data: ProjectData) -> Result<(), String> {
     let mut normalized_path = path.trim().to_string();
     if !normalized_path.to_lowercase().ends_with(".idts") {
         normalized_path.push_str(".idts");
     }
+    project_data.metadata.normalize_dimensions();
     crate::engine::recovery::update_cached_project_state(&project_data);
     project_data.save_to_file(Path::new(&normalized_path))
 }
@@ -817,9 +887,9 @@ async fn read_audio_file(path: String) -> Result<tauri::ipc::Response, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let meta = std::fs::metadata(&path)
             .map_err(|e| format!("Failed to stat file '{}': {}", path, e))?;
-        if meta.len() > 256 * 1024 * 1024 {
+        if meta.len() > 512 * 1024 * 1024 {
             return Err(format!(
-                "Audio file '{}' exceeds 256MB in-memory decode cap",
+                "Audio file '{}' exceeds 512MB in-memory decode cap",
                 path
             ));
         }
@@ -829,6 +899,16 @@ async fn read_audio_file(path: String) -> Result<tauri::ipc::Response, String> {
     })
     .await
     .map_err(|e| format!("read_audio_file task failed: {}", e))?
+}
+
+/// Extracts and caches an uncompressed float32 WAV for video containers or oversized audio files
+#[tauri::command]
+async fn extract_dsp_preview_audio(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::engine::audio::extract_dsp_preview_audio_file(&path)
+    })
+    .await
+    .map_err(|e| format!("extract_dsp_preview_audio task failed: {}", e))?
 }
 
 /// Native window control: Minimize window to taskbar
@@ -976,6 +1056,7 @@ pub fn run() {
             open_folder_dialog,
             save_file_dialog,
             open_lut_dialog,
+            reveal_in_explorer,
             import_media_batch,
             cancel_media_import,
             get_waveform_data,
@@ -1019,6 +1100,7 @@ pub fn run() {
             append_audio_recording_chunk,
             stop_audio_recording,
             read_audio_file,
+            extract_dsp_preview_audio,
             capture_preview_frame,
             extract_filmstrip_frames,
             ensure_project_filmstrips,

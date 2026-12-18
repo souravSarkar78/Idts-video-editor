@@ -86,6 +86,13 @@ export const SHORTCUT_DEFINITIONS: ShortcutAction[] = [
     description: 'Toggle downstream ripple mode for clip trims and moves',
   },
   {
+    id: 'toggle_cursor_mode',
+    label: 'Switch Mouse / Box Select Mode',
+    category: 'Timeline',
+    defaultKey: 'v',
+    description: 'Toggle between Normal Move Mouse and Timeline Box-Select Mode',
+  },
+  {
     id: 'undo',
     label: 'Undo Action',
     category: 'Timeline',
@@ -155,9 +162,12 @@ export function normalizeKeyEvent(e: KeyboardEvent): string {
   return parts.join('+');
 }
 
+export type SettingsTab = 'video' | 'shortcuts' | 'audio' | 'general' | 'media';
+
 interface ShortcutStore {
   shortcuts: Record<string, string>;
   isSettingsModalOpen: boolean;
+  settingsActiveTab: SettingsTab;
   recordingActionId: string | null;
   autoSaveIntervalSec: number;
   snappingEnabled: boolean;
@@ -165,7 +175,8 @@ interface ShortcutStore {
   proxyResolution: string;
   proxyCodec: string;
 
-  openSettingsModal: () => void;
+  openSettingsModal: (tab?: SettingsTab) => void;
+  setSettingsActiveTab: (tab: SettingsTab) => void;
   closeSettingsModal: () => void;
   startRecording: (actionId: string) => void;
   stopRecording: () => void;
@@ -186,6 +197,7 @@ const DEFAULT_MAP = SHORTCUT_DEFINITIONS.reduce((acc, def) => {
 export const useShortcutStore = create<ShortcutStore>((set, get) => ({
   shortcuts: { ...DEFAULT_MAP },
   isSettingsModalOpen: false,
+  settingsActiveTab: 'shortcuts',
   recordingActionId: null,
   autoSaveIntervalSec: 60,
   snappingEnabled: true,
@@ -193,7 +205,12 @@ export const useShortcutStore = create<ShortcutStore>((set, get) => ({
   proxyResolution: '720p',
   proxyCodec: 'h264_nvenc',
 
-  openSettingsModal: () => set({ isSettingsModalOpen: true }),
+  openSettingsModal: (tab?: SettingsTab) =>
+    set((state) => ({
+      isSettingsModalOpen: true,
+      settingsActiveTab: tab ?? state.settingsActiveTab,
+    })),
+  setSettingsActiveTab: (tab: SettingsTab) => set({ settingsActiveTab: tab }),
   closeSettingsModal: () => set({ isSettingsModalOpen: false, recordingActionId: null }),
 
   startRecording: (actionId: string) => set({ recordingActionId: actionId }),

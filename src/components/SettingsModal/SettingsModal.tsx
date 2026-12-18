@@ -14,6 +14,10 @@ import {
   Mic,
   Volume2,
   RefreshCw,
+  Tv,
+  Lock,
+  Unlock,
+  Maximize2,
 } from 'lucide-react';
 import {
   useShortcutStore,
@@ -21,6 +25,14 @@ import {
   normalizeKeyEvent,
 } from '../../store/shortcutStore';
 import { useTimelineStore } from '../../store/timelineStore';
+import { ScalingMode } from '../../types/ipc';
+import {
+  RESOLUTION_PRESET_OPTIONS,
+  SCALING_MODE_OPTIONS,
+  normalizeEvenDimension,
+  findPresetOptionId,
+  formatAspectRatioLabel,
+} from '../../utils/resolutionPresets';
 
 const CATEGORIES = ['All', 'Playback', 'Timeline', 'Project', 'Multicam'] as const;
 type CategoryType = (typeof CATEGORIES)[number];
@@ -28,6 +40,8 @@ type CategoryType = (typeof CATEGORIES)[number];
 export const SettingsModal: React.FC = () => {
   const {
     isSettingsModalOpen,
+    settingsActiveTab,
+    setSettingsActiveTab,
     closeSettingsModal,
     shortcuts,
     setShortcut,
@@ -44,6 +58,8 @@ export const SettingsModal: React.FC = () => {
   } = useShortcutStore();
 
   const {
+    project,
+    updateProjectResolution,
     availableAudioDevices,
     fetchAudioInputDevices,
     voiceoverSelectedDeviceId,
@@ -54,7 +70,23 @@ export const SettingsModal: React.FC = () => {
     setVoiceoverUseCountdown,
   } = useTimelineStore();
 
-  const [activeTab, setActiveTab] = useState<'shortcuts' | 'audio' | 'general' | 'media'>('shortcuts');
+  const activeTab = settingsActiveTab;
+  const setActiveTab = setSettingsActiveTab;
+  const [widthDraft, setWidthDraft] = useState<string>(String(project.width || 1920));
+  const [heightDraft, setHeightDraft] = useState<string>(String(project.height || 1080));
+  const [isCustomPresetSelected, setIsCustomPresetSelected] = useState<boolean>(
+    project.preset === 'custom'
+  );
+
+  useEffect(() => {
+    setWidthDraft(String(project.width || 1920));
+    setHeightDraft(String(project.height || 1080));
+    if (project.preset === 'custom') {
+      setIsCustomPresetSelected(true);
+    } else if (findPresetOptionId(project.width || 1920, project.height || 1080, project.preset) !== 'custom') {
+      setIsCustomPresetSelected(false);
+    }
+  }, [project.width, project.height, project.preset, isSettingsModalOpen]);
   const [selectedCat, setSelectedCat] = useState<CategoryType>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [recordedNotice, setRecordedNotice] = useState<string | null>(null);
@@ -191,10 +223,21 @@ export const SettingsModal: React.FC = () => {
         </div>
 
         {/* Modal Navigation Tabs */}
-        <div className="flex items-end border-b border-[#222630] bg-[#0E1015] px-5 pt-2.5 gap-2 shrink-0 h-11">
+        <div className="flex items-end border-b border-[#222630] bg-[#0E1015] px-5 pt-2.5 gap-2 shrink-0 h-11 overflow-x-auto">
+          <button
+            onClick={() => setActiveTab('video')}
+            className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-t border-t border-x transition-all cursor-pointer shrink-0 ${
+              activeTab === 'video'
+                ? 'bg-[#14161B] text-[#38BDF8] border-[#222630] border-b-[#14161B] -mb-[1px]'
+                : 'text-[#8A92A6] border-transparent hover:text-[#F0F3F8]'
+            }`}
+          >
+            <Tv size={14} />
+            <span>Video / Canvas</span>
+          </button>
           <button
             onClick={() => setActiveTab('shortcuts')}
-            className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-t border-t border-x transition-all cursor-pointer ${
+            className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-t border-t border-x transition-all cursor-pointer shrink-0 ${
               activeTab === 'shortcuts'
                 ? 'bg-[#14161B] text-[#38BDF8] border-[#222630] border-b-[#14161B] -mb-[1px]'
                 : 'text-[#8A92A6] border-transparent hover:text-[#F0F3F8]'
@@ -239,7 +282,257 @@ export const SettingsModal: React.FC = () => {
         </div>
 
         {/* Modal Body */}
-        {activeTab === 'shortcuts' ? (
+        {activeTab === 'video' ? (() => {
+          const curW = project.width || 1920;
+          const curH = project.height || 1080;
+          const selectedPresetId = isCustomPresetSelected
+            ? 'custom'
+            : findPresetOptionId(curW, curH, project.preset);
+          const isLocked = project.aspectRatioLocked ?? true;
+          const curScaling = project.scalingMode || 'fit_letterbox';
+          const aspectLabel = formatAspectRatioLabel(curW, curH);
+
+          const commitDimensions = (rawW: number, rawH: number, overridePreset?: 'custom') => {
+            const clampedW = normalizeEvenDimension(rawW, 256);
+            const clampedH = normalizeEvenDimension(rawH, 256);
+            setWidthDraft(String(clampedW));
+            setHeightDraft(String(clampedH));
+            void updateProjectResolution({
+              width: clampedW,
+              height: clampedH,
+              preset: overridePreset,
+            });
+          };
+
+          const handleBlurWidth = () => {
+            const parsed = Number(widthDraft);
+            const nextW = normalizeEvenDimension(Number.isFinite(parsed) && parsed > 0 ? parsed : curW, 256);
+            let nextH = curH;
+            if (isLocked && curW > 0 && curH > 0) {
+              nextH = normalizeEvenDimension(Math.round(nextW * (curH / curW)), 256);
+            }
+            setIsCustomPresetSelected(true);
+            commitDimensions(nextW, nextH, 'custom');
+          };
+
+          const handleBlurHeight = () => {
+            const parsed = Number(heightDraft);
+            const nextH = normalizeEvenDimension(Number.isFinite(parsed) && parsed > 0 ? parsed : curH, 256);
+            let nextW = curW;
+            if (isLocked && curW > 0 && curH > 0) {
+              nextW = normalizeEvenDimension(Math.round(nextH * (curW / curH)), 256);
+            }
+            setIsCustomPresetSelected(true);
+            commitDimensions(nextW, nextH, 'custom');
+          };
+
+          const handleSwapOrientation = () => {
+            const nextW = curH;
+            const nextH = curW;
+            const isMatched = RESOLUTION_PRESET_OPTIONS.some(
+              (o) => o.width === nextW && o.height === nextH
+            );
+            setIsCustomPresetSelected(!isMatched);
+            void updateProjectResolution({
+              width: nextW,
+              height: nextH,
+            });
+          };
+
+          return (
+            <div className="flex-1 p-5 space-y-4 overflow-y-auto text-xs min-h-0">
+              {/* Project Resolution Preset & Visual Preview */}
+              <div className="p-4 rounded-lg bg-[#0D0E11] border border-[#222630] space-y-4">
+                <div className="flex items-start justify-between gap-4">
+                  <div className="space-y-1">
+                    <h3 className="font-bold text-[#F0F3F8] flex items-center gap-1.5">
+                      <Maximize2 size={14} className="text-[#38BDF8]" />
+                      <span>Project Canvas & Aspect Ratio</span>
+                    </h3>
+                    <p className="text-[11px] text-[#64748B] leading-relaxed">
+                      Configure timeline resolution, mobile vertical aspect ratios (9:16 Reels / Shorts / TikTok), or custom even-aligned dimensions.
+                    </p>
+                  </div>
+
+                  {/* Mini Aspect Preview Box */}
+                  <div className="shrink-0 flex flex-col items-center gap-1 px-3 py-2 rounded-lg bg-[#14161B] border border-[#222630]">
+                    <div className="w-12 h-12 flex items-center justify-center">
+                      <div
+                        style={{
+                          aspectRatio: `${curW} / ${curH}`,
+                          width: curW >= curH ? '44px' : undefined,
+                          height: curH > curW ? '44px' : undefined,
+                        }}
+                        className="max-w-full max-h-full rounded-[3px] border border-[#38BDF8]/70 bg-[#38BDF8]/15 flex items-center justify-center text-[8px] font-mono font-bold text-[#38BDF8]"
+                      >
+                        {aspectLabel}
+                      </div>
+                    </div>
+                    <span className="text-[10px] font-mono text-[#94A3B8]">
+                      {curW}×{curH}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Preset Dropdown */}
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] text-[#8A92A6] font-medium">
+                    Resolution Preset
+                  </label>
+                  <select
+                    value={selectedPresetId}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === 'custom') {
+                        setIsCustomPresetSelected(true);
+                        void updateProjectResolution({
+                          width: curW,
+                          height: curH,
+                          preset: 'custom',
+                        });
+                        return;
+                      }
+                      const chosen = RESOLUTION_PRESET_OPTIONS.find((o) => o.id === val);
+                      if (chosen) {
+                        setIsCustomPresetSelected(false);
+                        void updateProjectResolution({
+                          width: chosen.width,
+                          height: chosen.height,
+                          preset: chosen.preset,
+                        });
+                      }
+                    }}
+                    className="w-full px-3 py-2 bg-[#14161B] border border-[#222630] rounded-md text-xs font-mono text-[#F0F3F8] focus:outline-none focus:border-[#38BDF8]/50 cursor-pointer"
+                  >
+                    {RESOLUTION_PRESET_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                    <option value="custom">Custom (Manual Width × Height)...</option>
+                  </select>
+                </div>
+
+                {/* Width / Swap / Height / Lock Row */}
+                <div className="grid grid-cols-[1fr_auto_1fr_auto] items-end gap-2.5">
+                  <div>
+                    <label className="block text-[10px] text-[#8A92A6] font-medium mb-1">
+                      Width (px, even ≥ 256)
+                    </label>
+                    <input
+                      type="number"
+                      min={256}
+                      max={8192}
+                      step={2}
+                      value={widthDraft}
+                      disabled={selectedPresetId !== 'custom'}
+                      onChange={(e) => setWidthDraft(e.target.value)}
+                      onBlur={handleBlurWidth}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          (e.target as HTMLInputElement).blur();
+                        }
+                      }}
+                      className={`w-full px-3 py-2 rounded-md text-xs font-mono border outline-none transition-colors ${
+                        selectedPresetId === 'custom'
+                          ? 'bg-[#14161B] border-[#222630] focus:border-[#38BDF8] text-[#F0F3F8]'
+                          : 'bg-[#101217] border-[#1D212B] text-[#64748B] cursor-not-allowed'
+                      }`}
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleSwapOrientation}
+                    className="px-2.5 py-2 rounded-md bg-[#181B22] hover:bg-[#222630] text-[#CBD5E1] hover:text-[#38BDF8] border border-[#2A2E3B] transition-colors flex items-center gap-1 cursor-pointer"
+                    title="Swap Orientation (⇄)"
+                  >
+                    <RefreshCw size={14} />
+                  </button>
+
+                  <div>
+                    <label className="block text-[10px] text-[#8A92A6] font-medium mb-1">
+                      Height (px, even ≥ 256)
+                    </label>
+                    <input
+                      type="number"
+                      min={256}
+                      max={8192}
+                      step={2}
+                      value={heightDraft}
+                      disabled={selectedPresetId !== 'custom'}
+                      onChange={(e) => setHeightDraft(e.target.value)}
+                      onBlur={handleBlurHeight}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          (e.target as HTMLInputElement).blur();
+                        }
+                      }}
+                      className={`w-full px-3 py-2 rounded-md text-xs font-mono border outline-none transition-colors ${
+                        selectedPresetId === 'custom'
+                          ? 'bg-[#14161B] border-[#222630] focus:border-[#38BDF8] text-[#F0F3F8]'
+                          : 'bg-[#101217] border-[#1D212B] text-[#64748B] cursor-not-allowed'
+                      }`}
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void updateProjectResolution({
+                        width: curW,
+                        height: curH,
+                        aspectRatioLocked: !isLocked,
+                      })
+                    }
+                    className={`px-2.5 py-2 rounded-md border transition-colors cursor-pointer flex items-center gap-1 ${
+                      isLocked
+                        ? 'bg-[#38BDF8]/15 text-[#38BDF8] border-[#38BDF8]/40'
+                        : 'bg-[#181B22] text-[#64748B] border-[#2A2E3B] hover:text-[#F0F3F8]'
+                    }`}
+                    title={isLocked ? 'Proportional aspect lock enabled' : 'Proportional aspect lock disabled'}
+                  >
+                    {isLocked ? <Lock size={14} /> : <Unlock size={14} />}
+                  </button>
+                </div>
+
+                {selectedPresetId !== 'custom' && (
+                  <p className="text-[10px] text-[#64748B]">
+                    Select <span className="text-[#CBD5E1] font-medium">Custom</span> in the preset list to edit width and height manually, or click{' '}
+                    <span className="text-[#38BDF8] font-medium">⇄</span> to swap Landscape ↔ Vertical.
+                  </p>
+                )}
+              </div>
+
+              {/* Clip Scaling Mode */}
+              <div className="p-4 rounded-lg bg-[#0D0E11] border border-[#222630] space-y-2.5">
+                <label className="block text-xs font-bold text-[#F0F3F8]">
+                  Clip Scaling
+                </label>
+                <select
+                  value={curScaling}
+                  onChange={(e) =>
+                    void updateProjectResolution({
+                      width: curW,
+                      height: curH,
+                      scalingMode: e.target.value as ScalingMode,
+                    })
+                  }
+                  className="w-full px-3 py-2 bg-[#14161B] border border-[#222630] rounded-md text-xs text-[#F0F3F8] focus:outline-none focus:border-[#38BDF8]/50 cursor-pointer"
+                >
+                  {SCALING_MODE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-[#64748B]">
+                  {SCALING_MODE_OPTIONS.find((o) => o.value === curScaling)?.description}
+                </p>
+              </div>
+            </div>
+          );
+        })() : activeTab === 'shortcuts' ? (
           <div className="flex-1 flex flex-col overflow-hidden p-5 gap-3.5 min-h-0">
             {/* Search and Category Filter Toolbar */}
             <div className="flex items-center justify-between gap-3 shrink-0">

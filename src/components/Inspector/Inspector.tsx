@@ -39,7 +39,8 @@ import { formatDeltaSeconds } from '../../utils/timecode';
 import { Clip, MediaTrack } from '../../types/ipc';
 import { ColorGradingInspector } from './ColorGradingInspector';
 import { SpectralDenoiseInspector } from './SpectralDenoiseInspector';
-import { getInterpolatedVolumeDb } from '../../utils/audioMastering';
+import { AudioFadeControls } from '../Audio/AudioFadeControls';
+import { getInterpolatedVolumeDb, resolveClipFadeParams } from '../../utils/audioMastering';
 import { getClipFloatAudioInfo, analyzeWaveformHeadroom } from '../../utils/audioFloatUtils';
 
 export const Inspector: React.FC = () => {
@@ -89,6 +90,8 @@ export const Inspector: React.FC = () => {
     updateTextClipStyle,
     applyTextPreset,
     updateClipAudioProcessing,
+    setClipAudioFades,
+    setClipVideoFades,
     addOrUpdateVolumeKeyframe,
     removeVolumeKeyframe,
     updateTrackDucking,
@@ -144,6 +147,8 @@ export const Inspector: React.FC = () => {
       updateTextClipStyle: state.updateTextClipStyle,
       applyTextPreset: state.applyTextPreset,
       updateClipAudioProcessing: state.updateClipAudioProcessing,
+      setClipAudioFades: state.setClipAudioFades,
+      setClipVideoFades: state.setClipVideoFades,
       addOrUpdateVolumeKeyframe: state.addOrUpdateVolumeKeyframe,
       removeVolumeKeyframe: state.removeVolumeKeyframe,
       updateTrackDucking: state.updateTrackDucking,
@@ -262,6 +267,7 @@ export const Inspector: React.FC = () => {
 
   const [audioSections, setAudioSections] = useState({
     volume: true,
+    fades: true,
     spectral: false,
     eq: false,
     ducking: false,
@@ -1754,6 +1760,41 @@ export const Inspector: React.FC = () => {
                       className="w-full h-1 bg-[#1A1E27] rounded-lg appearance-none cursor-pointer accent-[#38BDF8]"
                     />
                   </div>
+
+                  {/* 6. Video Opacity Fade In / Fade Out */}
+                  <div className="pt-2 border-t border-[#1C202B] space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-bold text-[#F0F3F8]">Opacity Fade In / Out</span>
+                      <span className="text-[9px] font-mono text-[#64748B]">
+                        Drag clip top corners or adjust here
+                      </span>
+                    </div>
+                    <AudioFadeControls
+                      clip={selectedClip}
+                      domain="video"
+                      compact={true}
+                      onUpdateFades={(updates, commitHistory) =>
+                        setClipVideoFades(
+                          selectedClip.id,
+                          {
+                            ...(updates.fadeInSeconds !== undefined
+                              ? { videoFadeInSeconds: updates.fadeInSeconds }
+                              : {}),
+                            ...(updates.fadeOutSeconds !== undefined
+                              ? { videoFadeOutSeconds: updates.fadeOutSeconds }
+                              : {}),
+                            ...(updates.fadeInCurve !== undefined
+                              ? { videoFadeInCurve: updates.fadeInCurve }
+                              : {}),
+                            ...(updates.fadeOutCurve !== undefined
+                              ? { videoFadeOutCurve: updates.fadeOutCurve }
+                              : {}),
+                          },
+                          Boolean(commitHistory)
+                        )
+                      }
+                    />
+                  </div>
                 </div>
               )}
             </div>
@@ -2666,37 +2707,84 @@ export const Inspector: React.FC = () => {
                       </div>
 
                       {/* Mute & Solo Track Quick Toggles */}
-                      {parentTrack && (
-                        <div className="flex items-center gap-2 pt-2 border-t border-[#1C202B]">
-                          <button
-                            onClick={() => toggleMute(parentTrack.id)}
-                            className={`flex-1 py-1.5 rounded text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                              parentTrack.muted
-                                ? 'bg-red-500/20 text-red-400 border border-red-500/40'
-                                : 'bg-[#181B22] text-[#8A92A6] hover:text-[#F0F3F8] border border-[#222630]'
-                            }`}
-                          >
-                            {parentTrack.muted ? <VolumeX size={12} /> : <Volume2 size={12} />}
-                            <span>{parentTrack.muted ? 'MUTED' : 'MUTE'}</span>
-                          </button>
+                      {parentTrack && (() => {
+                        const isTrackMuted = Boolean(parentTrack.muted || parentTrack.isMuted);
+                        const isTrackSolo = Boolean(parentTrack.solo || parentTrack.isSolo);
+                        return (
+                          <div className="flex items-center gap-2 pt-2 border-t border-[#1C202B]">
+                            <button
+                              onClick={() => toggleMute(parentTrack.id)}
+                              className={`flex-1 py-1.5 rounded text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                                isTrackMuted
+                                  ? 'bg-red-500/20 text-red-400 border border-red-500/40'
+                                  : 'bg-[#181B22] text-[#8A92A6] hover:text-[#F0F3F8] border border-[#222630]'
+                              }`}
+                            >
+                              {isTrackMuted ? <VolumeX size={12} /> : <Volume2 size={12} />}
+                              <span>{isTrackMuted ? 'MUTED' : 'MUTE'}</span>
+                            </button>
 
-                          <button
-                            onClick={() => toggleSolo(parentTrack.id)}
-                            className={`flex-1 py-1.5 rounded text-xs font-bold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
-                              parentTrack.solo
-                                ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40'
-                                : 'bg-[#181B22] text-[#8A92A6] hover:text-[#F0F3F8] border border-[#222630]'
-                            }`}
-                          >
-                            <span>SOLO</span>
-                          </button>
-                        </div>
-                      )}
+                            <button
+                              onClick={() => toggleSolo(parentTrack.id)}
+                              className={`flex-1 py-1.5 rounded text-xs font-bold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                                isTrackSolo
+                                  ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40'
+                                  : 'bg-[#181B22] text-[#8A92A6] hover:text-[#F0F3F8] border border-[#222630]'
+                              }`}
+                            >
+                              <span>SOLO</span>
+                            </button>
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
                 </div>
 
-                {/* 2. Spectral Noise Profiling & Intelligent Ambient Noise Fill - Collapsed by default */}
+                {/* 2. Audio Fade In / Fade Out (Linear & Non-Linear Curves) - Open by default */}
+                {selectedClip && (() => {
+                  const fadeMeta = resolveClipFadeParams(selectedClip);
+                  const hasAnyFade = fadeMeta.fadeInSeconds > 0.01 || fadeMeta.fadeOutSeconds > 0.01;
+                  return (
+                    <div className="rounded-lg bg-[#0D0E11] border border-[#222630] overflow-hidden">
+                      <div
+                        onClick={() => toggleAudioSection('fades')}
+                        className="p-3 flex items-center justify-between cursor-pointer hover:bg-[#14161F]/60 transition-colors select-none"
+                      >
+                        <span className="text-xs font-bold text-[#F0F3F8] flex items-center gap-1.5">
+                          <svg viewBox="0 0 16 16" className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" fill="none">
+                            <path d="M1.5 13 C4.5 13 5 3.5 8 3.5 C11 3.5 11.5 13 14.5 13" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
+                          </svg>
+                          <span>Fade In / Fade Out</span>
+                          {hasAnyFade && (
+                            <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-[#F59E0B]/15 text-[#F59E0B] border border-[#F59E0B]/35 ml-0.5">
+                              {fadeMeta.fadeInSeconds.toFixed(1)}s / {fadeMeta.fadeOutSeconds.toFixed(1)}s
+                            </span>
+                          )}
+                        </span>
+                        <span className="text-[#8A92A6]">
+                          {audioSections.fades ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                        </span>
+                      </div>
+
+                      {audioSections.fades && (
+                        <div className="p-3 pt-0 border-t border-[#1C202B] mt-1">
+                          <AudioFadeControls
+                            clip={selectedClip}
+                            compact={true}
+                            onUpdateFades={(updates, commitHistory) =>
+                              commitHistory
+                                ? updateClipAudioProcessing(selectedClip!.id, updates)
+                                : setClipAudioFades(selectedClip!.id, updates)
+                            }
+                          />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {/* 3. Spectral Noise Profiling & Intelligent Ambient Noise Fill - Collapsed by default */}
                 <div className="rounded-lg bg-[#0D0E11] border border-[#222630] overflow-hidden">
                   <div
                     onClick={() => toggleAudioSection('spectral')}

@@ -8,12 +8,15 @@ use serde::Deserialize;
 
 use crate::models::ipc::ClipMetadata;
 use crate::engine::metadata::{
-    find_ffprobe_executable, parse_fractional_fps, populate_audio_stream_metadata,
+    compute_effective_video_dimensions, extract_stream_rotation, find_ffprobe_executable,
+    parse_fractional_fps, populate_audio_stream_metadata,
 };
 
 #[derive(Debug, Deserialize)]
 struct FFprobeStreamTags {
+    #[allow(dead_code)]
     handler_name: Option<String>,
+    rotate: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -22,6 +25,7 @@ struct FFprobeStreamEntry {
     codec_name: Option<String>,
     codec_tag_string: Option<String>,
     tags: Option<FFprobeStreamTags>,
+    side_data_list: Option<Vec<serde_json::Value>>,
     width: Option<u32>,
     height: Option<u32>,
     r_frame_rate: Option<String>,
@@ -62,7 +66,7 @@ pub fn probe_clip_lightweight(file_path: &str) -> Result<ClipMetadata, String> {
         "-v",
         "error",
         "-show_entries",
-        "stream=codec_type,codec_name,codec_tag_string,width,height,duration,r_frame_rate,sample_rate,channels,sample_fmt,bits_per_raw_sample,bits_per_sample:stream_tags=handler_name:format=duration,size:format_tags=creation_time,DATE,creation_time_utc",
+        "stream=codec_type,codec_name,codec_tag_string,width,height,duration,r_frame_rate,sample_rate,channels,sample_fmt,bits_per_raw_sample,bits_per_sample:stream_tags=handler_name,rotate:stream_side_data=rotation:format=duration,size:format_tags=creation_time,DATE,creation_time_utc",
         "-of",
         "json",
         file_path,
@@ -127,8 +131,22 @@ pub fn probe_clip_lightweight(file_path: &str) -> Result<ClipMetadata, String> {
         for s in streams {
             let codec_type = s.codec_type.as_deref().unwrap_or("");
             if codec_type.eq_ignore_ascii_case("video") && metadata.width.is_none() {
-                metadata.width = s.width;
-                metadata.height = s.height;
+                let rotate_tag = s.tags.as_ref().and_then(|t| t.rotate.as_deref());
+                let rot_deg = extract_stream_rotation(s.side_data_list.as_deref(), rotate_tag);
+                metadata.rotation_degrees = Some(rot_deg);
+
+                if let (Some(rw), Some(rh)) = (s.width, s.height) {
+                    let (eff_w, eff_h, is_vertical) =
+                        compute_effective_video_dimensions(rw, rh, rot_deg);
+                    metadata.width = Some(eff_w);
+                    metadata.height = Some(eff_h);
+                    metadata.effective_width = Some(eff_w);
+                    metadata.effective_height = Some(eff_h);
+                    metadata.is_vertical = Some(is_vertical);
+                } else {
+                    metadata.width = s.width;
+                    metadata.height = s.height;
+                }
                 metadata.codec = s.codec_name.clone();
 
                 if let Some(r_fps) = &s.r_frame_rate {

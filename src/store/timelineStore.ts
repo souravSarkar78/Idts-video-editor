@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { useShortcutStore } from './shortcutStore';
+import { AudioFadeCurve, evalAudioFadeGain } from '../utils/audioMastering';
 import {
   TimelineProject,
   MediaTrack,
@@ -55,7 +56,14 @@ import {
   CameraTimeOffset,
   FilmstripBatchReadyPayload,
   FilmstripClipRequest,
+  ResolutionPreset,
+  ScalingMode,
 } from '../types/ipc';
+import {
+  normalizeEvenDimension,
+  inferResolutionPreset,
+  hasOrientationMismatch,
+} from '../utils/resolutionPresets';
 import { loadAudioBuffer, unlockAudioContext, purgeAudioBufferCache } from '../utils/audioMastering';
 import {
   setFilePoster,
@@ -281,6 +289,7 @@ let ingestListenerPromise: Promise<void> | null = null;
 let waveformListenerPromise: Promise<void> | null = null;
 let proxyListenerPromise: Promise<void> | null = null;
 let stabilizationListenerPromise: Promise<void> | null = null;
+let videoFrameRequestSeq = 0;
 
 function normalizeMediaPath(p?: string): string {
   return p ? p.replace(/\\/g, '/').toLowerCase() : '';
@@ -420,6 +429,78 @@ export function calculateTotalProjectDuration(tracks: MediaTrack[]): number {
 }
 
 /**
+ * Resolves clamped video opacity fade-in / fade-out durations and curve shapes for a clip.
+ */
+export function resolveClipVideoFadeParams(
+  clip?: Pick<
+    Clip,
+    | 'durationSeconds'
+    | 'durationMs'
+    | 'videoFadeInSeconds'
+    | 'videoFadeOutSeconds'
+    | 'videoFadeInCurve'
+    | 'videoFadeOutCurve'
+  > | null
+): {
+  fadeInSeconds: number;
+  fadeOutSeconds: number;
+  fadeInCurve: AudioFadeCurve;
+  fadeOutCurve: AudioFadeCurve;
+  durationSeconds: number;
+} {
+  const dur = Math.max(
+    0.05,
+    clip?.durationSeconds ?? (clip?.durationMs ? clip.durationMs / 1000 : 10)
+  );
+  let fadeIn = Math.max(0, clip?.videoFadeInSeconds ?? 0);
+  let fadeOut = Math.max(0, clip?.videoFadeOutSeconds ?? 0);
+  if (fadeIn + fadeOut > dur && fadeIn + fadeOut > 0) {
+    const ratio = dur / (fadeIn + fadeOut);
+    fadeIn *= ratio;
+    fadeOut *= ratio;
+  }
+  const norm = (c?: string): AudioFadeCurve =>
+    c === 's_curve' || c === 'logarithmic' || c === 'exponential' || c === 'linear' ? c : 'linear';
+  return {
+    fadeInSeconds: fadeIn,
+    fadeOutSeconds: fadeOut,
+    fadeInCurve: norm(clip?.videoFadeInCurve),
+    fadeOutCurve: norm(clip?.videoFadeOutCurve),
+    durationSeconds: dur,
+  };
+}
+
+/**
+ * Computes combined video opacity fade multiplier [0..1] at clip-relative time `offsetSec`.
+ */
+export function getClipVideoFadeMultiplier(
+  clip?: Pick<
+    Clip,
+    | 'durationSeconds'
+    | 'durationMs'
+    | 'videoFadeInSeconds'
+    | 'videoFadeOutSeconds'
+    | 'videoFadeInCurve'
+    | 'videoFadeOutCurve'
+  > | null,
+  offsetSec: number = 0
+): number {
+  const { fadeInSeconds, fadeOutSeconds, fadeInCurve, fadeOutCurve, durationSeconds } =
+    resolveClipVideoFadeParams(clip);
+  if (fadeInSeconds <= 0.001 && fadeOutSeconds <= 0.001) return 1;
+
+  const t = Math.max(0, Math.min(durationSeconds, offsetSec));
+  let mult = 1;
+  if (fadeInSeconds > 0.001 && t < fadeInSeconds) {
+    mult *= evalAudioFadeGain(t / fadeInSeconds, fadeInCurve);
+  }
+  if (fadeOutSeconds > 0.001 && t > durationSeconds - fadeOutSeconds) {
+    mult *= evalAudioFadeGain((durationSeconds - t) / fadeOutSeconds, fadeOutCurve);
+  }
+  return Math.max(0, Math.min(1, mult));
+}
+
+/**
  * Computes interpolated motion transform values (linear / ease_in_out) at the given playhead time
  */
 export function getInterpolatedClipTransform(clip: Clip, playhead: number) {
@@ -452,12 +533,15 @@ export function getInterpolatedClipTransform(clip: Clip, playhead: number) {
     return defaultVal;
   };
 
+  const baseOpacity = interpolateProp('opacity', clip.opacity ?? 1.0);
+  const fadeMult = getClipVideoFadeMultiplier(clip, relTime);
+
   return {
     scale: interpolateProp('scale', clip.scale ?? 1.0),
     positionX: interpolateProp('position_x', clip.positionX ?? 0),
     positionY: interpolateProp('position_y', clip.positionY ?? 0),
     rotation: interpolateProp('rotation', clip.rotation ?? 0),
-    opacity: interpolateProp('opacity', clip.opacity ?? 1.0),
+    opacity: Math.max(0, Math.min(1, baseOpacity * fadeMult)),
   };
 }
 
@@ -576,7 +660,7 @@ export interface TimelineState {
   fetchFilterCatalog: () => Promise<void>;
   setActiveFilterCategory: (categoryId: string) => void;
   setSamplePreviewMode: (mode: 'default' | 'video_frame') => void;
-  refreshVideoFrameSnapshot: () => Promise<void>;
+  refreshVideoFrameSnapshot: (force?: boolean) => Promise<void>;
   applyFilterPreset: (preset: FilterPreset, targetClipId?: string) => void;
   removeFilterFromClip: (targetClipId?: string) => void;
   setClipFilterIntensity: (intensity: number, targetClipId?: string) => void;
@@ -626,6 +710,22 @@ export interface TimelineState {
   stopVoiceoverRecording: () => Promise<string | null>;
   cancelVoiceoverRecording: () => void;
   updateClipAudioProcessing: (clipId: string, settings: Partial<AudioProcessingSettings>) => void;
+  setClipAudioFades: (
+    clipId: string,
+    fades: Partial<
+      Pick<AudioProcessingSettings, 'fadeInSeconds' | 'fadeOutSeconds' | 'fadeInCurve' | 'fadeOutCurve'>
+    >
+  ) => void;
+  setClipVideoFades: (
+    clipId: string,
+    fades: Partial<
+      Pick<
+        Clip,
+        'videoFadeInSeconds' | 'videoFadeOutSeconds' | 'videoFadeInCurve' | 'videoFadeOutCurve'
+      >
+    >,
+    commitHistory?: boolean
+  ) => void;
   captureNoiseProfile: (clipId: string, startSec?: number, durationSec?: number) => Promise<boolean>;
   clearNoiseProfile: (clipId: string) => void;
   updateNoiseProfileSettings: (clipId: string, updates: Partial<NoiseDenoiseAndFillProfile>) => void;
@@ -827,6 +927,25 @@ export interface TimelineState {
   loadProjectData: (data: ProjectData, filePath?: string) => void;
   setProjectName: (name: string) => void;
 
+  // Project Resolution & Orientation Match Prompt
+  resolutionMismatchPrompt: {
+    clipName: string;
+    clipWidth: number;
+    clipHeight: number;
+    clipIsVertical: boolean;
+  } | null;
+  suppressResolutionMismatchPrompt: boolean;
+  updateProjectResolution: (settings: {
+    width: number;
+    height: number;
+    preset?: ResolutionPreset;
+    aspectRatioLocked?: boolean;
+    scalingMode?: ScalingMode;
+    persist?: boolean;
+  }) => Promise<void>;
+  dismissResolutionMismatchPrompt: (dontAskAgain?: boolean) => void;
+  acceptResolutionMismatchSwitch: () => Promise<void>;
+
   // Milestone 12: Production Recovery, Process Lifecycle & System Health
   recoverySnapshot: AutosaveSnapshotInfo | null;
   lastAutoSavedAt: Date | null;
@@ -858,6 +977,11 @@ export interface TimelineState {
   edgeDragMode: 'trim' | 'stretch';
   setEdgeDragMode: (mode: 'trim' | 'stretch') => void;
   toggleEdgeDragMode: () => void;
+
+  // Timeline Pointer Tool: Normal Move Mouse vs On-Clip Marquee Select Mode
+  timelineCursorMode: 'move' | 'select';
+  setTimelineCursorMode: (mode: 'move' | 'select') => void;
+  toggleTimelineCursorMode: () => void;
   stretchClip: (
     clipId: string,
     newDurSec: number,
@@ -1004,6 +1128,9 @@ const INITIAL_PROJECT: TimelineProject = {
   sampleRate: 48000,
   width: 1920,
   height: 1080,
+  preset: 'landscape_16_9',
+  aspectRatioLocked: true,
+  scalingMode: 'fit_letterbox',
   durationMs: 120000,
   tracks: [],
   bins: INITIAL_BINS,
@@ -1015,37 +1142,35 @@ const INITIAL_PROJECT: TimelineProject = {
  * stripping redundant UI compatibility aliases and ensuring consistent fields.
  */
 export function sanitizeTrackForIpc(track: MediaTrack): MediaTrack {
+  const {
+    type: legacyType,
+    isMuted: legacyMuted,
+    isSolo: legacySolo,
+    isLocked: legacyLocked,
+    isVisible: legacyVisible,
+    ...restTrack
+  } = track as MediaTrack & {
+    type?: 'video' | 'audio' | 'text';
+    isMuted?: boolean;
+    isSolo?: boolean;
+    isLocked?: boolean;
+    isVisible?: boolean;
+  };
+
   return {
-    id: track.id,
-    name: track.name,
-    trackType: track.trackType || track.type || 'video',
-    muted: Boolean(track.muted ?? track.isMuted ?? false),
-    solo: Boolean(track.solo ?? track.isSolo ?? false),
-    locked: Boolean(track.locked ?? track.isLocked ?? false),
-    visible: track.visible !== false && track.isVisible !== false,
-    color: track.color,
-    volume: track.volume,
-    pan: track.pan,
-    timeOffsetSeconds: track.timeOffsetSeconds,
-    clips: (track.clips || []).map((clip) => ({
-      id: clip.id,
-      trackId: clip.trackId,
-      name: clip.name,
-      filePath: clip.filePath,
-      startTimeMs: clip.startTimeMs,
-      durationMs: clip.durationMs,
-      sourceOffsetMs: clip.sourceOffsetMs,
-      synced: Boolean(clip.synced ?? clip.isSynced ?? false),
-      mediaType: clip.mediaType,
-      inPointSeconds: clip.inPointSeconds,
-      outPointSeconds: clip.outPointSeconds,
-      startPositionSeconds: clip.startPositionSeconds,
-      durationSeconds: clip.durationSeconds,
-      isSynced: clip.isSynced,
-      syncDeltaSeconds: clip.syncDeltaSeconds,
-      waveformPeaks: clip.waveformPeaks,
-      metadata: clip.metadata,
-    })),
+    ...restTrack,
+    trackType: track.trackType || legacyType || 'video',
+    muted: Boolean(track.muted ?? legacyMuted ?? false),
+    solo: Boolean(track.solo ?? legacySolo ?? false),
+    locked: Boolean(track.locked ?? legacyLocked ?? false),
+    visible: track.visible !== false && legacyVisible !== false,
+    clips: (track.clips || []).map((clip) => {
+      const { waveformPeaks: _omitPeaks, ...restClip } = clip;
+      return {
+        ...restClip,
+        synced: Boolean(clip.synced ?? clip.isSynced ?? false),
+      };
+    }),
   };
 }
 
@@ -1349,6 +1474,31 @@ let debounceStabTimer: ReturnType<typeof setTimeout> | null = null;
 
 const activeAnalyzeRequests = new Set<string>();
 const activePreviewRequests = new Set<string>();
+const promptedResolutionPaths = new Set<string>();
+
+function maybeBuildResolutionMismatchPrompt(
+  clipName: string,
+  filePath: string,
+  clipW: number | undefined,
+  clipH: number | undefined,
+  projW: number,
+  projH: number,
+  suppressed: boolean,
+  hasExistingVideoClips: boolean
+) {
+  if (suppressed || hasExistingVideoClips) return null;
+  if (!clipW || !clipH || clipW <= 0 || clipH <= 0) return null;
+  if (!hasOrientationMismatch(clipW, clipH, projW, projH)) return null;
+  const key = `${filePath.replace(/\\/g, '/').toLowerCase()}::${projW}x${projH}`;
+  if (promptedResolutionPaths.has(key)) return null;
+  promptedResolutionPaths.add(key);
+  return {
+    clipName,
+    clipWidth: normalizeEvenDimension(clipW, 256),
+    clipHeight: normalizeEvenDimension(clipH, 256),
+    clipIsVertical: clipH > clipW,
+  };
+}
 
 export const useTimelineStore = create<TimelineState>((set, get) => ({
   appToast: null,
@@ -1372,6 +1522,8 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
   dismissToast: () => set({ appToast: null }),
 
   project: INITIAL_PROJECT,
+  resolutionMismatchPrompt: null,
+  suppressResolutionMismatchPrompt: false,
   tracks: INITIAL_TRACKS,
   bins: INITIAL_BINS,
   assets: INITIAL_ASSETS,
@@ -1397,7 +1549,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
   inspectorTab: 'video',
   lastSyncMessage: null,
   syncPlacementMode: 'compact',
-  syncGapCushionSec: 1.0,
+  syncGapCushionSec: 0,
   videoSyncPattern: 'VID_{YYYY}{MM}{DD}_{HH}{mm}{ss}',
   audioSyncPattern: 'TX{#}_MIC{#}_{YYYY}{MM}{DD}_{HH}{mm}{ss}',
   syncModalTab: 'filename',
@@ -1438,6 +1590,10 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
   edgeDragMode: 'trim',
   setEdgeDragMode: (edgeDragMode) => set({ edgeDragMode }),
   toggleEdgeDragMode: () => set((state) => ({ edgeDragMode: state.edgeDragMode === 'trim' ? 'stretch' : 'trim' })),
+  timelineCursorMode: 'move',
+  setTimelineCursorMode: (timelineCursorMode) => set({ timelineCursorMode }),
+  toggleTimelineCursorMode: () =>
+    set((state) => ({ timelineCursorMode: state.timelineCursorMode === 'move' ? 'select' : 'move' })),
   isSilenceModalOpen: false,
   setSilenceModalOpen: (isSilenceModalOpen) => set({ isSilenceModalOpen }),
   isNoiseModalOpen: false,
@@ -1881,37 +2037,93 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
     }
   },
 
-  refreshVideoFrameSnapshot: async () => {
-    const { tracks, playhead, selectedClipId, isVideoFrameLoading } = get();
-    if (isVideoFrameLoading) return;
+  refreshVideoFrameSnapshot: async (force = false) => {
+    const { tracks, playhead, selectedClipId, isPlaying } = get();
+    // Do not spam frame extraction while video is actively playing unless explicitly requested
+    if (isPlaying && !force) return;
 
-    // Find targeted clip: selected clip or top video clip under playhead
-    const allClips = tracks.flatMap((t) => t.clips || []);
-    let target = selectedClipId ? allClips.find((c) => c.id === selectedClipId) : null;
-    if (!target) {
-      const candidates = allClips.filter((c) => {
-        const start = c.startPositionSeconds ?? (c.startTimeMs / 1000);
-        const dur = c.durationSeconds ?? (c.durationMs / 1000);
-        return playhead >= start && playhead <= start + dur;
-      });
-      target = candidates[candidates.length - 1] || null;
-    }
+    const isVideoClipCandidate = (clip: Clip, track?: { trackType?: string; type?: string }) => {
+      if (!clip.filePath || clip.filePath.includes('adjustment_layer') || clip.isAdjustmentLayer) {
+        return false;
+      }
+      if (clip.textContent !== undefined || track?.trackType === 'text' || track?.type === 'text') {
+        return false;
+      }
+      if (clip.mediaType === 'audio' || track?.trackType === 'audio' || track?.type === 'audio') {
+        return false;
+      }
+      if (/\.(wav|mp3|aac|m4a|flac|ogg|opus)$/i.test(clip.filePath)) {
+        return false;
+      }
+      return (
+        clip.mediaType === 'video' ||
+        track?.trackType === 'video' ||
+        track?.type === 'video' ||
+        /\.(mp4|mov|mkv|avi|m4v|webm|mts|m2ts)$/i.test(clip.filePath)
+      );
+    };
 
-    if (!target || !target.filePath || target.filePath.includes('adjustment_layer')) {
+    const videoEntries = tracks.flatMap((t) =>
+      (t.clips || [])
+        .filter((c) => isVideoClipCandidate(c, t))
+        .map((c) => ({ clip: c, track: t }))
+    );
+
+    if (videoEntries.length === 0) {
       return;
     }
 
-    set({ isVideoFrameLoading: true });
-    try {
-      const startSec = target.startPositionSeconds ?? (target.startTimeMs / 1000);
-      const inPtSec = target.inPointSeconds ?? (target.sourceOffsetMs ? target.sourceOffsetMs / 1000 : 0);
-      const clipTimestamp = Math.max(0, playhead - startSec) + inPtSec;
+    // 1. Prefer explicitly selected video clip
+    let targetEntry = selectedClipId
+      ? videoEntries.find((e) => e.clip.id === selectedClipId)
+      : undefined;
 
-      const base64Uri = await tauriInvoke<string>('capture_preview_frame', {
-        sourcePath: target.filePath,
-        timestampSec: clipTimestamp,
+    // 2. Otherwise pick video clip under current playhead (topmost visible video track first)
+    if (!targetEntry) {
+      targetEntry = videoEntries.find(({ clip }) => {
+        const start = clip.startPositionSeconds ?? clip.startTimeMs / 1000;
+        const dur = clip.durationSeconds ?? clip.durationMs / 1000;
+        return playhead >= start && playhead <= start + dur;
       });
+    }
 
+    // 3. Fallback: first video clip on timeline (so clicking Frame at 0:00 or in a gap still shows a frame)
+    if (!targetEntry) {
+      targetEntry = videoEntries[0];
+    }
+
+    const target = targetEntry.clip;
+    const reqId = ++videoFrameRequestSeq;
+    set({ isVideoFrameLoading: true });
+
+    try {
+      const startSec = target.startPositionSeconds ?? target.startTimeMs / 1000;
+      const durSec = target.durationSeconds ?? target.durationMs / 1000;
+      const inPtSec = target.inPointSeconds ?? (target.sourceOffsetMs ? target.sourceOffsetMs / 1000 : 0);
+      const clampedRel = Math.max(0, Math.min(durSec, playhead - startSec));
+      const clipTimestamp = clampedRel + inPtSec;
+
+      const preferredSource =
+        target.hasProxy && target.proxyPath ? target.proxyPath : target.filePath;
+
+      let base64Uri: string | null = null;
+      try {
+        base64Uri = await tauriInvoke<string>('capture_preview_frame', {
+          sourcePath: preferredSource,
+          timestampSec: clipTimestamp,
+        });
+      } catch (proxyCaptureErr) {
+        if (preferredSource !== target.filePath) {
+          base64Uri = await tauriInvoke<string>('capture_preview_frame', {
+            sourcePath: target.filePath,
+            timestampSec: clipTimestamp,
+          });
+        } else {
+          throw proxyCaptureErr;
+        }
+      }
+
+      if (reqId !== videoFrameRequestSeq) return;
       if (base64Uri) {
         set({ videoFrameSnapshot: base64Uri, isVideoFrameLoading: false });
       } else {
@@ -1919,7 +2131,9 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
       }
     } catch (err) {
       console.warn('capture_preview_frame failed:', err);
-      set({ isVideoFrameLoading: false });
+      if (reqId === videoFrameRequestSeq) {
+        set({ isVideoFrameLoading: false });
+      }
     }
   },
 
@@ -2213,8 +2427,16 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
                 ...prev,
                 durationSeconds: dur,
                 durationMs: Math.round(dur * 1000),
-                width: metadata.width ?? prev.width,
-                height: metadata.height ?? prev.height,
+                width: metadata.effectiveWidth ?? metadata.width ?? prev.width,
+                height: metadata.effectiveHeight ?? metadata.height ?? prev.height,
+                effectiveWidth: metadata.effectiveWidth ?? metadata.width ?? prev.effectiveWidth,
+                effectiveHeight: metadata.effectiveHeight ?? metadata.height ?? prev.effectiveHeight,
+                isVertical:
+                  metadata.isVertical ??
+                  (metadata.effectiveHeight !== undefined && metadata.effectiveWidth !== undefined
+                    ? metadata.effectiveHeight > metadata.effectiveWidth
+                    : prev.isVertical),
+                rotationDegrees: metadata.rotationDegrees ?? prev.rotationDegrees,
                 framerate: metadata.framerate ?? prev.framerate,
                 sampleRate: metadata.sampleRate ?? prev.sampleRate,
                 channels: metadata.channels ?? prev.channels,
@@ -2259,8 +2481,24 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
             ? effectiveTotal
             : Math.min(effectiveTotal, Math.max(state.ingestCurrent, current));
 
+          const readyAsset = targetIndex !== -1 ? updatedAssets[targetIndex] : null;
+          const nextPrompt =
+            status === 'ready' && readyAsset && readyAsset.mediaType === 'video' && !state.resolutionMismatchPrompt
+              ? maybeBuildResolutionMismatchPrompt(
+                  readyAsset.name,
+                  readyAsset.filePath,
+                  readyAsset.effectiveWidth ?? readyAsset.width,
+                  readyAsset.effectiveHeight ?? readyAsset.height,
+                  state.project.width || 1920,
+                  state.project.height || 1080,
+                  state.suppressResolutionMismatchPrompt,
+                  state.tracks.some((t) => (t.trackType || t.type) === 'video' && t.clips.length > 0)
+                )
+              : null;
+
           set({
             ...(targetIndex !== -1 ? { assets: updatedAssets } : {}),
+            ...(nextPrompt ? { resolutionMismatchPrompt: nextPrompt } : {}),
             ingestTotal: isDone ? 0 : effectiveTotal,
             ingestCurrent: isDone ? 0 : monotonicCurrent,
             ingestStatusMessage: isDone ? '' : status,
@@ -2663,8 +2901,14 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
       waveformStatus: { type: 'pending' },
       metadata: {
         durationSeconds: durSec,
-        width: asset.width,
-        height: asset.height,
+        width: asset.effectiveWidth ?? asset.width,
+        height: asset.effectiveHeight ?? asset.height,
+        effectiveWidth: asset.effectiveWidth ?? asset.width,
+        effectiveHeight: asset.effectiveHeight ?? asset.height,
+        isVertical:
+          asset.isVertical ??
+          (asset.width && asset.height ? asset.height > asset.width : undefined),
+        rotationDegrees: asset.rotationDegrees,
         framerate: asset.framerate,
         sampleRate: asset.sampleRate,
         channels: asset.channels,
@@ -2702,6 +2946,9 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
     };
 
     set((state) => {
+      const hadVideoClipsBefore = state.tracks.some(
+        (t) => (t.trackType || t.type) === 'video' && t.clips.length > 0
+      );
       const updatedTracks = state.tracks.map((t) => {
         if (t.id === trackId) {
           const newClips = [...t.clips, newClip];
@@ -2721,10 +2968,25 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
         120
       );
 
+      const mismatchPrompt =
+        newClip.mediaType === 'video' && !state.resolutionMismatchPrompt
+          ? maybeBuildResolutionMismatchPrompt(
+              newClip.name,
+              newClip.filePath,
+              newClip.metadata?.effectiveWidth ?? newClip.metadata?.width,
+              newClip.metadata?.effectiveHeight ?? newClip.metadata?.height,
+              state.project.width || 1920,
+              state.project.height || 1080,
+              state.suppressResolutionMismatchPrompt,
+              hadVideoClipsBefore
+            )
+          : null;
+
       return {
         tracks: updatedTracks,
         selectedClipId: newClip.id,
         selectedTrackId: track.id,
+        ...(mismatchPrompt ? { resolutionMismatchPrompt: mismatchPrompt } : {}),
         project: {
           ...state.project,
           durationMs: Math.max(state.project.durationMs, Math.round(maxClipEnd * 1000)),
@@ -2826,8 +3088,14 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
         waveformStatus: { type: 'pending' },
         metadata: {
           durationSeconds: durSec,
-          width: asset.width,
-          height: asset.height,
+          width: asset.effectiveWidth ?? asset.width,
+          height: asset.effectiveHeight ?? asset.height,
+          effectiveWidth: asset.effectiveWidth ?? asset.width,
+          effectiveHeight: asset.effectiveHeight ?? asset.height,
+          isVertical:
+            asset.isVertical ??
+            (asset.width && asset.height ? asset.height > asset.width : undefined),
+          rotationDegrees: asset.rotationDegrees,
           framerate: asset.framerate,
           sampleRate: asset.sampleRate,
           channels: asset.channels,
@@ -2863,14 +3131,35 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
       120
     );
 
-    set((state) => ({
-      tracks: updatedTracks,
-      selectedClipId: newClipsCreated[newClipsCreated.length - 1]?.id || state.selectedClipId,
-      project: {
-        ...state.project,
-        durationMs: Math.max(state.project.durationMs, Math.round(maxClipEnd * 1000)),
-      },
-    }));
+    set((state) => {
+      const hadVideoClipsBefore = state.tracks.some(
+        (t) => (t.trackType || t.type) === 'video' && t.clips.length > 0
+      );
+      const firstVideoClip = newClipsCreated.find((c) => c.mediaType === 'video');
+      const mismatchPrompt =
+        firstVideoClip && !state.resolutionMismatchPrompt
+          ? maybeBuildResolutionMismatchPrompt(
+              firstVideoClip.name,
+              firstVideoClip.filePath,
+              firstVideoClip.metadata?.effectiveWidth ?? firstVideoClip.metadata?.width,
+              firstVideoClip.metadata?.effectiveHeight ?? firstVideoClip.metadata?.height,
+              state.project.width || 1920,
+              state.project.height || 1080,
+              state.suppressResolutionMismatchPrompt,
+              hadVideoClipsBefore
+            )
+          : null;
+
+      return {
+        tracks: updatedTracks,
+        selectedClipId: newClipsCreated[newClipsCreated.length - 1]?.id || state.selectedClipId,
+        ...(mismatchPrompt ? { resolutionMismatchPrompt: mismatchPrompt } : {}),
+        project: {
+          ...state.project,
+          durationMs: Math.max(state.project.durationMs, Math.round(maxClipEnd * 1000)),
+        },
+      };
+    });
 
     if (isTauri) {
       const videoBatch: FilmstripClipRequest[] = [];
@@ -3592,6 +3881,46 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
     }));
   },
 
+  setClipAudioFades: (clipId, fades) => {
+    set((state) => ({
+      tracks: state.tracks.map((t) => ({
+        ...t,
+        clips: t.clips.map((c) => {
+          if (c.id !== clipId) return c;
+          const current = c.audioProcessing || {
+            gainDb: c.volumeDb ?? 0,
+            pan: c.pan ?? 0,
+            bassGain: c.bassGain ?? 0,
+            midGain: c.midGain ?? 0,
+            trebleGain: c.trebleGain ?? 0,
+            volumeKeyframes: c.volumeKeyframes || [],
+          };
+          const updated: AudioProcessingSettings = {
+            ...current,
+            ...fades,
+          };
+          return {
+            ...c,
+            audioProcessing: updated,
+          };
+        }),
+      })),
+    }));
+  },
+
+  setClipVideoFades: (clipId, fades, commitHistory = false) => {
+    if (commitHistory) {
+      get().pushHistory();
+    }
+    set((state) => ({
+      tracks: state.tracks.map((t) => ({
+        ...t,
+        clips: t.clips.map((c) => (c.id === clipId ? { ...c, ...fades } : c)),
+      })),
+      isDirty: true,
+    }));
+  },
+
   captureNoiseProfile: async (clipId, startSec, durationSec) => {
     let targetClip: Clip | null = null;
     for (const t of get().tracks) {
@@ -4046,57 +4375,58 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
 
   toggleTrackVisibility: (trackId) => {
     set((state) => ({
-      tracks: state.tracks.map((t) =>
-        t.id === trackId
-          ? {
-              ...t,
-              visible: t.visible !== undefined ? !t.visible : false,
-              isVisible: t.isVisible !== undefined ? !t.isVisible : false,
-            }
-          : t
-      ),
+      tracks: state.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        const currentlyVisible = t.visible !== false && t.isVisible !== false;
+        const nextVisible = !currentlyVisible;
+        return {
+          ...t,
+          visible: nextVisible,
+          isVisible: nextVisible,
+        };
+      }),
     }));
   },
 
   toggleMute: (trackId) => {
     set((state) => ({
-      tracks: state.tracks.map((t) =>
-        t.id === trackId
-          ? {
-              ...t,
-              muted: !t.muted,
-              isMuted: !t.isMuted,
-            }
-          : t
-      ),
+      tracks: state.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        const nextMuted = !Boolean(t.muted || t.isMuted);
+        return {
+          ...t,
+          muted: nextMuted,
+          isMuted: nextMuted,
+        };
+      }),
     }));
   },
 
   toggleSolo: (trackId) => {
     set((state) => ({
-      tracks: state.tracks.map((t) =>
-        t.id === trackId
-          ? {
-              ...t,
-              solo: !t.solo,
-              isSolo: !t.isSolo,
-            }
-          : t
-      ),
+      tracks: state.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        const nextSolo = !Boolean(t.solo || t.isSolo);
+        return {
+          ...t,
+          solo: nextSolo,
+          isSolo: nextSolo,
+        };
+      }),
     }));
   },
 
   toggleLock: (trackId) => {
     set((state) => ({
-      tracks: state.tracks.map((t) =>
-        t.id === trackId
-          ? {
-              ...t,
-              locked: !t.locked,
-              isLocked: !t.isLocked,
-            }
-          : t
-      ),
+      tracks: state.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        const nextLocked = !Boolean(t.locked || t.isLocked);
+        return {
+          ...t,
+          locked: nextLocked,
+          isLocked: nextLocked,
+        };
+      }),
     }));
   },
 
@@ -5831,8 +6161,9 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
       ...config,
       tracks: cleanTracks,
       project: cleanProject,
-      width: config.width || project.width || 1920,
-      height: config.height || project.height || 1080,
+      width: normalizeEvenDimension(config.width || project.width || 1920, 16),
+      height: normalizeEvenDimension(config.height || project.height || 1080, 16),
+      scalingMode: config.scalingMode || project.scalingMode || 'fit_letterbox',
       fps: config.fps || project.fps || 30.0,
       codec: config.codec || 'h264_nvenc',
       denoiseEnabled: config.denoiseEnabled ?? false,
@@ -6284,8 +6615,11 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
         createdAt: new Date().toISOString(),
         modifiedAt: new Date().toISOString(),
         fps: project.fps || 30,
-        width: project.width || 1920,
-        height: project.height || 1080,
+        width: normalizeEvenDimension(project.width || 1920, 256),
+        height: normalizeEvenDimension(project.height || 1080, 256),
+        preset: project.preset || inferResolutionPreset(project.width || 1920, project.height || 1080),
+        aspectRatioLocked: project.aspectRatioLocked ?? true,
+        scalingMode: project.scalingMode || 'fit_letterbox',
         durationMs: project.durationMs || 120000,
       },
       mediaPool: {
@@ -6385,19 +6719,28 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
         ? data.metadata.name
         : (fileBaseName || data.metadata.name || 'Untitled Project');
 
+    const normW = normalizeEvenDimension(data.metadata.width || 1920, 256);
+    const normH = normalizeEvenDimension(data.metadata.height || 1080, 256);
+    promptedResolutionPaths.clear();
+
     set({
       project: {
         id: data.metadata.id,
         name: resolvedName,
         fps: data.metadata.fps,
-        width: data.metadata.width,
-        height: data.metadata.height,
+        width: normW,
+        height: normH,
+        preset: data.metadata.preset || inferResolutionPreset(normW, normH),
+        aspectRatioLocked: data.metadata.aspectRatioLocked ?? true,
+        scalingMode: data.metadata.scalingMode || 'fit_letterbox',
         durationMs: data.metadata.durationMs,
         sampleRate: 48000,
         tracks: data.timeline.tracks,
         bins: data.mediaPool.bins,
         assets: data.mediaPool.assets,
       },
+      resolutionMismatchPrompt: null,
+      suppressResolutionMismatchPrompt: false,
       tracks: data.timeline.tracks,
       transitions: data.timeline.transitions || [],
       bins: data.mediaPool.bins,
@@ -6500,8 +6843,11 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
         createdAt: new Date().toISOString(),
         modifiedAt: new Date().toISOString(),
         fps: project.fps || 30,
-        width: project.width || 1920,
-        height: project.height || 1080,
+        width: normalizeEvenDimension(project.width || 1920, 256),
+        height: normalizeEvenDimension(project.height || 1080, 256),
+        preset: project.preset || inferResolutionPreset(project.width || 1920, project.height || 1080),
+        aspectRatioLocked: project.aspectRatioLocked ?? true,
+        scalingMode: project.scalingMode || 'fit_letterbox',
         durationMs: project.durationMs || 120000,
       },
       mediaPool: {
@@ -6650,22 +6996,31 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
       }));
       return proxyPath;
     } catch (err) {
+      const wasCancelled =
+        get().proxyStatus[filePath] === 'cancelled' ||
+        String(err).toLowerCase().includes('cancelled');
       set((state) => ({
-        proxyStatus: { ...state.proxyStatus, [filePath]: 'error' },
+        proxyStatus: {
+          ...state.proxyStatus,
+          [filePath]: wasCancelled ? 'cancelled' : 'error',
+        },
       }));
-      throw err;
+      if (!wasCancelled) {
+        throw err;
+      }
+      return null;
     }
   },
 
   cancelClipProxy: async (filePath) => {
+    set((state) => ({
+      proxyStatus: { ...state.proxyStatus, [filePath]: 'cancelled' },
+    }));
     if (isTauri) {
       try {
         await tauriInvoke('cancel_clip_proxy', { path: filePath });
       } catch {}
     }
-    set((state) => ({
-      proxyStatus: { ...state.proxyStatus, [filePath]: 'cancelled' },
-    }));
   },
 
   deleteClipProxy: async (filePath) => {
@@ -7011,23 +7366,27 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
   },
 
   createNewProject: () => {
-    const newProj = {
+    promptedResolutionPaths.clear();
+    const newProj: TimelineProject = {
       id: `proj_${Date.now()}`,
       name: 'Untitled Project',
       fps: 30,
       sampleRate: 48000,
       width: 1920,
       height: 1080,
+      preset: 'landscape_16_9',
+      aspectRatioLocked: true,
+      scalingMode: 'fit_letterbox',
       durationMs: 120000,
       tracks: INITIAL_TRACKS,
       transitions: [],
-      selectedTransitionId: null,
-      activeDragTransition: null,
       bins: INITIAL_BINS,
       assets: [],
     };
     set({
       project: newProj,
+      resolutionMismatchPrompt: null,
+      suppressResolutionMismatchPrompt: false,
       tracks: INITIAL_TRACKS,
       transitions: [],
       selectedTransitionId: null,
@@ -7043,6 +7402,64 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
       historyFuture: [],
     });
     updateAppTitle('Untitled Project', false, null);
+  },
+
+  updateProjectResolution: async ({
+    width,
+    height,
+    preset,
+    aspectRatioLocked,
+    scalingMode,
+    persist = true,
+  }) => {
+    const normW = normalizeEvenDimension(width, 256);
+    const normH = normalizeEvenDimension(height, 256);
+    const resolvedPreset = preset ?? inferResolutionPreset(normW, normH);
+
+    set((state) => ({
+      project: {
+        ...state.project,
+        width: normW,
+        height: normH,
+        preset: resolvedPreset,
+        aspectRatioLocked:
+          aspectRatioLocked !== undefined
+            ? aspectRatioLocked
+            : (state.project.aspectRatioLocked ?? true),
+        scalingMode: scalingMode ?? state.project.scalingMode ?? 'fit_letterbox',
+      },
+      isDirty: true,
+    }));
+
+    const { currentProjectPath, project, saveProject } = get();
+    updateAppTitle(project.name || 'Untitled Project', true, currentProjectPath);
+    if (persist && currentProjectPath) {
+      await saveProject(false);
+    }
+  },
+
+  dismissResolutionMismatchPrompt: (dontAskAgain = false) => {
+    set((state) => ({
+      resolutionMismatchPrompt: null,
+      suppressResolutionMismatchPrompt:
+        dontAskAgain ? true : state.suppressResolutionMismatchPrompt,
+    }));
+  },
+
+  acceptResolutionMismatchSwitch: async () => {
+    const prompt = get().resolutionMismatchPrompt;
+    if (!prompt) return;
+    set({ resolutionMismatchPrompt: null });
+    await get().updateProjectResolution({
+      width: prompt.clipWidth,
+      height: prompt.clipHeight,
+      persist: true,
+    });
+    get().showToast({
+      type: 'success',
+      title: 'Project Canvas Updated',
+      message: `Switched project resolution to ${normalizeEvenDimension(prompt.clipWidth, 256)}×${normalizeEvenDimension(prompt.clipHeight, 256)}.`,
+    });
   },
 
   // Phase 8: Motion Transform Controls, Dynamic Keyframing Engine, Speed Ramping, Lens Effects
@@ -7984,3 +8401,14 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
   },
 
 }));
+
+// Keep project.durationMs synchronized with actual edited timeline span (shrinks on trim/cut/delete too)
+useTimelineStore.subscribe((state, prevState) => {
+  if (state.tracks === prevState.tracks) return;
+  const computedMs = Math.round(calculateTotalProjectDuration(state.tracks) * 1000);
+  if (state.project.durationMs !== computedMs) {
+    useTimelineStore.setState({
+      project: { ...state.project, durationMs: computedMs },
+    });
+  }
+});

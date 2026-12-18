@@ -13,6 +13,7 @@ import { AutoCaptionModal } from './components/AutoCaption/AutoCaptionModal';
 import { VoiceoverModal } from './components/Voiceover/VoiceoverModal';
 import { NoiseProfileModal } from './components/Audio/NoiseProfileModal';
 import { AdvancedAudioModal } from './components/Audio/AdvancedAudioModal';
+import { ResolutionMismatchModal } from './components/ProjectResolution/ResolutionMismatchModal';
 import { TimelineAudioPlayer } from './components/Audio/TimelineAudioPlayer';
 import { StudioTooltipOverlay } from './components/StudioTooltipOverlay';
 import { ErrorBoundary } from './components/ErrorBoundary/ErrorBoundary';
@@ -32,6 +33,7 @@ export const App: React.FC = () => {
     rippleDeleteClip,
     toggleSnapping,
     toggleRippleMode,
+    toggleTimelineCursorMode,
     initProxyEventListener,
     initStabilizationEventListener,
     initIngestEventListener,
@@ -75,6 +77,7 @@ export const App: React.FC = () => {
       rippleDeleteClip: state.rippleDeleteClip,
       toggleSnapping: state.toggleSnapping,
       toggleRippleMode: state.toggleRippleMode,
+      toggleTimelineCursorMode: state.toggleTimelineCursorMode,
       initProxyEventListener: state.initProxyEventListener,
       initStabilizationEventListener: state.initStabilizationEventListener,
       initIngestEventListener: state.initIngestEventListener,
@@ -422,6 +425,10 @@ export const App: React.FC = () => {
             e.preventDefault();
             toggleRippleMode();
             return;
+          case 'toggle_cursor_mode':
+            e.preventDefault();
+            toggleTimelineCursorMode();
+            return;
           case 'undo':
             e.preventDefault();
             undo();
@@ -486,6 +493,8 @@ export const App: React.FC = () => {
     deleteSelectedClips,
     rippleDeleteClip,
     toggleSnapping,
+    toggleRippleMode,
+    toggleTimelineCursorMode,
     undo,
     redo,
     saveProject,
@@ -671,6 +680,9 @@ export const App: React.FC = () => {
 
       {/* Preferences & Keyboard Shortcuts Configuration Dialog */}
       <SettingsModal />
+
+      {/* Smart Vertical / Orientation Video Resolution Match Prompt */}
+      <ResolutionMismatchModal />
 
       {/* Audio Silence Auto-Cut Configuration Dialog */}
       <SilenceModal />

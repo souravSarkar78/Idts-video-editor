@@ -37,11 +37,13 @@ import {
   Compass,
   Loader2,
   Clock,
+  MousePointer,
   X,
 } from 'lucide-react';
 import { Diamond, Subtitles, Waves } from '@/components/Icons';
 import { useShallow } from 'zustand/react/shallow';
 import { useTimelineStore } from '../../store/timelineStore';
+import { useShortcutStore } from '../../store/shortcutStore';
 import { formatTimecode, formatDeltaSeconds } from '../../utils/timecode';
 import { MediaTrack, Clip, Transition } from '../../types/ipc';
 import { ClipAudioWaveform } from './ClipAudioWaveform';
@@ -130,6 +132,8 @@ export const Timeline: React.FC = () => {
     stretchClip,
     edgeDragMode,
     setEdgeDragMode,
+    timelineCursorMode,
+    setTimelineCursorMode,
     setExportModalOpen,
     syncAllTracks,
     executeTauriSync,
@@ -227,6 +231,8 @@ export const Timeline: React.FC = () => {
       stretchClip: state.stretchClip,
       edgeDragMode: state.edgeDragMode,
       setEdgeDragMode: state.setEdgeDragMode,
+      timelineCursorMode: state.timelineCursorMode,
+      setTimelineCursorMode: state.setTimelineCursorMode,
       setExportModalOpen: state.setExportModalOpen,
       syncAllTracks: state.syncAllTracks,
       executeTauriSync: state.executeTauriSync,
@@ -370,7 +376,12 @@ export const Timeline: React.FC = () => {
     isDragging: boolean;
     initialSelectedIds: string[];
     isShift: boolean;
+    startedOnClip: boolean;
   } | null>(null);
+  const justFinishedMarqueeDragRef = useRef(false);
+  const cursorModeShortcut = useShortcutStore(
+    (state) => state.shortcuts['toggle_cursor_mode'] || 'v'
+  ).toUpperCase();
 
   // Selection completeness guard ref to prevent stale closures during drag sessions
   const selectedClipIdsRef = useRef<string[]>(selectedClipIds);
@@ -485,7 +496,10 @@ export const Timeline: React.FC = () => {
     return Math.max(max, end);
   }, 0);
 
-  const durationSeconds = Math.max((project.durationMs || 120000) / 1000, maxClipEndSec > 0 ? maxClipEndSec + 30 : 60);
+  const durationSeconds =
+    maxClipEndSec > 0
+      ? Math.max(60, maxClipEndSec + 30)
+      : Math.max(60, (project.durationMs || 120000) / 1000);
 
   const pendingScrollLeftRef = useRef<number | null>(null);
 
@@ -847,7 +861,11 @@ export const Timeline: React.FC = () => {
       if (marqueeRef.current) {
         if (marqueeRef.current.isDragging) {
           setMarqueeBox(null);
-        } else if (!marqueeRef.current.isShift) {
+          justFinishedMarqueeDragRef.current = true;
+          window.setTimeout(() => {
+            justFinishedMarqueeDragRef.current = false;
+          }, 60);
+        } else if (!marqueeRef.current.isShift && !marqueeRef.current.startedOnClip) {
           // Normal click on empty track space: clear selection and seek playhead
           selectClips([]);
           const clickSec = Math.max(0, marqueeRef.current.startX / zoom);
@@ -1095,6 +1113,7 @@ export const Timeline: React.FC = () => {
 
   const handleSelectClip = useCallback(
     (clipId: string, isShift?: boolean) => {
+      if (justFinishedMarqueeDragRef.current) return;
       selectClip(clipId, isShift);
       // Auto-switch Inspector to 'audio' if selecting an audio clip or clip on audio track
       for (const t of tracks) {
@@ -1243,6 +1262,50 @@ export const Timeline: React.FC = () => {
 
           <div className="h-4 w-[1px] bg-[#222630] mx-0.5" />
 
+          {/* 3b. Pointer Mode Switcher: Normal Mouse (Click/Move) vs Track Box-Select */}
+          <div className="flex items-center bg-[#101217] p-0.5 rounded-md border border-[#222630]">
+            <button
+              type="button"
+              onClick={() => setTimelineCursorMode('move')}
+              className={`w-6 h-6 flex items-center justify-center rounded transition-all cursor-pointer ${
+                timelineCursorMode === 'move'
+                  ? 'bg-sky-600 text-white font-medium shadow-xs'
+                  : 'text-[#8A92A6] hover:text-[#CBD5E1]'
+              }`}
+              title={`Normal Mouse / Move Mode (${cursorModeShortcut}): Left-click & drag clips to move, or drag empty track space to select`}
+            >
+              <MousePointer
+                size={12}
+                className={timelineCursorMode === 'move' ? 'text-white' : 'text-[#8A92A6]'}
+              />
+            </button>
+            <button
+              type="button"
+              onClick={() => setTimelineCursorMode('select')}
+              className={`w-6 h-6 flex items-center justify-center rounded transition-all cursor-pointer ${
+                timelineCursorMode === 'select'
+                  ? 'bg-emerald-600 text-white font-medium shadow-xs'
+                  : 'text-[#8A92A6] hover:text-[#CBD5E1]'
+              }`}
+              title={`Box Select Mode (${cursorModeShortcut}): Drag directly over any clip or track to select multiple clips`}
+            >
+              <svg viewBox="0 0 14 14" className="w-3 h-3" fill="none">
+                <rect
+                  x="1.75"
+                  y="1.75"
+                  width="10.5"
+                  height="10.5"
+                  rx="1"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeDasharray="2.5 1.8"
+                />
+              </svg>
+            </button>
+          </div>
+
+          <div className="h-4 w-[1px] bg-[#222630] mx-0.5" />
+
           {/* 4. Split Clip */}
           <button
             onClick={() => splitClipAtPlayhead()}
@@ -1343,34 +1406,7 @@ export const Timeline: React.FC = () => {
 
           <div className="h-4 w-[1px] bg-[#222630] mx-0.5" />
 
-          {/* 9. Dynamic Track Adders */}
-          <button
-            onClick={() => addTrack('video')}
-            className="h-7 px-2 flex items-center gap-1 rounded-md bg-[#1A1D24] hover:bg-[#222630] border border-[#222630] text-[#8A92A6] hover:text-[#38BDF8] transition-colors cursor-pointer"
-            title="Add Video Track"
-          >
-            <Plus size={10} strokeWidth={3} className="text-[#38BDF8]" />
-            <Video size={13} className="text-[#38BDF8]" />
-          </button>
-
-          <button
-            onClick={() => addTrack('audio')}
-            className="h-7 px-2 flex items-center gap-1 rounded-md bg-[#1A1D24] hover:bg-[#222630] border border-[#222630] text-[#8A92A6] hover:text-[#F59E0B] transition-colors cursor-pointer"
-            title="Add Audio Track"
-          >
-            <Plus size={10} strokeWidth={3} className="text-[#F59E0B]" />
-            <Mic size={13} className="text-[#F59E0B]" />
-          </button>
-
-          <button
-            onClick={() => addTextClip()}
-            className="h-7 px-2 flex items-center gap-1 rounded-md bg-[#1A1D24] hover:bg-[#222630] border border-[#222630] text-[#8A92A6] hover:text-[#A855F7] transition-colors cursor-pointer"
-            title="Add Title / Text Overlay Track (T)"
-          >
-            <Plus size={10} strokeWidth={3} className="text-[#A855F7]" />
-            <Type size={13} className="text-[#A855F7]" />
-          </button>
-
+          {/* 9. AI Captions & Voiceover Record */}
           <button
             onClick={() => setIsAutoCaptionModalOpen(true)}
             className="h-7 px-2.5 flex items-center gap-1.5 rounded-md bg-[#1C202B] hover:bg-[#A855F7]/20 border border-[#222630] hover:border-[#A855F7]/50 text-[#A855F7] text-xs font-semibold transition-all cursor-pointer shadow-xs"
@@ -1502,9 +1538,43 @@ export const Timeline: React.FC = () => {
         {/* LEFT COLUMN: Dynamic Track Headers */}
         <div className="w-56 shrink-0 bg-[#14161B] border-r border-[#222630] flex flex-col z-10 shadow-lg">
           {/* Header row corresponding to Timecode Ruler */}
-          <div className="h-7 bg-[#14161B] border-b border-[#222630] flex items-center justify-between px-3 text-[10px] font-bold uppercase tracking-wider text-[#64748B]">
-            <span>Tracks ({tracks.length})</span>
-            <span className="text-[9px] font-mono lowercase text-[#525D73]">drag assets here</span>
+          <div className="h-7 bg-[#14161B] border-b border-[#222630] flex items-center justify-between px-2.5 shrink-0">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] truncate">
+              Tracks ({tracks.length})
+            </span>
+
+            {/* Compact Track Adders directly above track column */}
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => addTrack('video')}
+                className="h-5 px-1.5 flex items-center gap-0.5 rounded bg-[#1A1D24] hover:bg-[#38BDF8]/15 border border-[#222630] hover:border-[#38BDF8]/50 text-[#38BDF8] transition-colors cursor-pointer"
+                title="Add Video Track"
+              >
+                <Plus size={9} strokeWidth={3} />
+                <Video size={11} />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => addTrack('audio')}
+                className="h-5 px-1.5 flex items-center gap-0.5 rounded bg-[#1A1D24] hover:bg-[#F59E0B]/15 border border-[#222630] hover:border-[#F59E0B]/50 text-[#F59E0B] transition-colors cursor-pointer"
+                title="Add Audio Track"
+              >
+                <Plus size={9} strokeWidth={3} />
+                <Mic size={11} />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => addTextClip()}
+                className="h-5 px-1.5 flex items-center gap-0.5 rounded bg-[#1A1D24] hover:bg-[#A855F7]/15 border border-[#222630] hover:border-[#A855F7]/50 text-[#A855F7] transition-colors cursor-pointer"
+                title="Add Title / Text Overlay Track (T)"
+              >
+                <Plus size={9} strokeWidth={3} />
+                <Type size={11} />
+              </button>
+            </div>
           </div>
 
           {/* Dynamic Track Header Items */}
@@ -1595,14 +1665,17 @@ export const Timeline: React.FC = () => {
             ref={tracksContainerRef}
             data-timeline-container="true"
             style={{ width: `${totalRulerSeconds * zoom}px` }}
-            className="flex-1 relative timeline-grid min-h-[160px]"
+            className={`flex-1 relative timeline-grid min-h-[160px] ${
+              timelineCursorMode === 'select' ? 'cursor-crosshair' : ''
+            }`}
             onDragOver={(e) => handleLaneDragOver(e)}
             onDrop={handleTimelineContainerDrop}
             onMouseDown={(e) => {
               const target = e.target as HTMLElement;
-              // If not clicking a clip, button, or input, initiate marquee selection / seek
+              const clickedClip = Boolean(target.closest('[data-clip-id]'));
+              const canStartMarquee = timelineCursorMode === 'select' || !clickedClip;
               if (
-                !target.closest('[data-clip-id]') &&
+                canStartMarquee &&
                 !target.closest('button') &&
                 !target.closest('input') &&
                 e.button === 0
@@ -1620,6 +1693,7 @@ export const Timeline: React.FC = () => {
                   isDragging: false,
                   initialSelectedIds: e.shiftKey ? [...selectedClipIds] : [],
                   isShift: e.shiftKey,
+                  startedOnClip: clickedClip,
                 };
               }
             }}
@@ -1735,6 +1809,7 @@ export const Timeline: React.FC = () => {
                     });
                   }}
                   edgeDragMode={edgeDragMode}
+                  cursorMode={timelineCursorMode}
                   onStartTrimLeft={(clipId, mouseX, isAlt = false) => {
                     if (track.locked || track.isLocked) return;
                     const c = track.clips.find((item) => item.id === clipId);
@@ -2259,6 +2334,7 @@ interface DynamicTrackLaneProps {
     mediaType?: string
   ) => void;
   edgeDragMode?: 'trim' | 'stretch';
+  cursorMode?: 'move' | 'select';
   onStartTrimLeft: (id: string, clientX: number, isAlt?: boolean) => void;
   onStartTrimRight: (id: string, clientX: number, isAlt?: boolean) => void;
   onDragOver: (e: React.DragEvent) => void;
@@ -2358,6 +2434,7 @@ const DynamicTrackLane: React.FC<DynamicTrackLaneProps> = React.memo(({
   activeDragTransition = null,
   visibleTimeRange,
   edgeDragMode = 'trim',
+  cursorMode = 'move',
   onSelectClip,
   onStartDragClip,
   onStartTrimLeft,
@@ -2458,6 +2535,7 @@ const DynamicTrackLane: React.FC<DynamicTrackLaneProps> = React.memo(({
             isDragging={isDragging}
             isExternalDragging={isExternalDragging}
             edgeDragMode={edgeDragMode}
+            cursorMode={cursorMode}
             isStabilizationAnalyzing={isStabilizationAnalyzing?.[clip.id]}
             visibleTimeRange={visibleTimeRange}
             onSelectClip={onSelectClip}
@@ -2531,7 +2609,7 @@ const DynamicTrackLane: React.FC<DynamicTrackLaneProps> = React.memo(({
                   useTimelineStore.getState().selectClips([]);
                   setSelectedTransitionId?.(isSelected ? null : transition.id);
                 }}
-                className={`absolute top-1.5 bottom-1.5 rounded-md flex items-center justify-center cursor-pointer select-none transition-all shadow-lg backdrop-blur-xs ${
+                className={`absolute top-3.5 bottom-3.5 rounded-md flex items-center justify-center cursor-pointer select-none transition-all shadow-lg backdrop-blur-xs ${
                   isSelected
                     ? 'z-[100] bg-[#A855F7] border-2 border-white ring-2 ring-[#A855F7] text-white shadow-[0_0_16px_rgba(168,85,247,0.85)]'
                     : 'z-30 bg-[#A855F7]/80 hover:bg-[#A855F7] border border-[#A855F7] text-white'
@@ -2735,8 +2813,10 @@ const DynamicTrackLane: React.FC<DynamicTrackLaneProps> = React.memo(({
             );
           }
 
-          // If no transition yet, render cut joint drop receiver
-          const jointWidth = activeDragTransition ? 64 : 24;
+          // If no transition yet, render cut joint drop receiver.
+          // When not dragging a transition from the Effects panel, keep pointer-events-none and low z-index
+          // so corner fade/opacity and edge trim handles at the cut joint always retain input priority.
+          const jointWidth = activeDragTransition ? 64 : 8;
           const jointLeft = cutJointPx - jointWidth / 2;
 
           return (
@@ -2750,12 +2830,12 @@ const DynamicTrackLane: React.FC<DynamicTrackLaneProps> = React.memo(({
                 left: `${jointLeft}px`,
                 width: `${jointWidth}px`,
               }}
-              className={`absolute top-0 bottom-0 z-30 flex items-center justify-center transition-all pointer-events-auto ${
+              className={`absolute transition-all flex items-center justify-center ${
                 activeDragTransition
-                  ? 'bg-[#A855F7]/35 border-2 border-dashed border-[#A855F7] shadow-[0_0_16px_rgba(168,85,247,0.55)] cursor-copy'
-                  : 'hover:bg-[#A855F7]/20 group'
+                  ? 'top-0 bottom-0 z-40 pointer-events-auto bg-[#A855F7]/35 border-2 border-dashed border-[#A855F7] shadow-[0_0_16px_rgba(168,85,247,0.55)] cursor-copy'
+                  : 'top-3.5 bottom-3.5 z-[5] pointer-events-none group'
               }`}
-              title="Cut Joint: Drop or click transition here"
+              title={activeDragTransition ? 'Drop transition onto cut joint' : undefined}
             >
               {activeDragTransition ? (
                 <div className="flex flex-col items-center gap-0.5 text-white pointer-events-none scale-105 transition-transform animate-pulse">

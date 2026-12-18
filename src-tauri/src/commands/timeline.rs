@@ -53,6 +53,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 duration_ms: 15000,
+                ..Default::default()
             },
             media_pool: MediaPool {
                 bins: vec![],

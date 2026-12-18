@@ -230,41 +230,54 @@ pub fn capture_preview_frame(source_path: String, timestamp_sec: f64) -> Result<
     let ffmpeg_bin = find_ffmpeg_executable()
         .ok_or_else(|| "Could not locate sidecar FFmpeg binary".to_string())?;
 
-    let ss_str = format!("{:.3}", timestamp_sec.max(0.0));
+    let run_extract = |seek_sec: f64| -> Result<Vec<u8>, String> {
+        let ss_str = format!("{:.3}", seek_sec.max(0.0));
+        let mut cmd = std::process::Command::new(&ffmpeg_bin);
+        cmd.args([
+            "-v",
+            "error",
+            "-y",
+            "-ss",
+            &ss_str,
+            "-i",
+            &source_path,
+            "-vframes",
+            "1",
+            "-vf",
+            "scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2",
+            "-q:v",
+            "3",
+            output_file.to_str().unwrap_or("current_frame.jpg"),
+        ]);
 
-    let mut cmd = std::process::Command::new(ffmpeg_bin);
-    cmd.args([
-        "-y",
-        "-ss",
-        &ss_str,
-        "-i",
-        &source_path,
-        "-vframes",
-        "1",
-        "-vf",
-        "scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2",
-        "-q:v",
-        "3",
-        output_file.to_str().unwrap_or("current_frame.jpg"),
-    ]);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
 
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
+        let output = cmd
+            .output()
+            .map_err(|e| format!("Failed to execute FFmpeg for frame extraction: {}", e))?;
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to execute FFmpeg for frame extraction: {}", e))?;
+        if !output.status.success() {
+            let err_msg = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("FFmpeg frame extraction failed: {}", err_msg));
+        }
 
-    if !output.status.success() {
-        let err_msg = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("FFmpeg frame extraction failed: {}", err_msg));
-    }
+        let bytes = std::fs::read(&output_file)
+            .map_err(|e| format!("Failed to read extracted frame file: {}", e))?;
+        if bytes.is_empty() {
+            return Err("FFmpeg produced empty preview frame".to_string());
+        }
+        Ok(bytes)
+    };
 
-    let frame_bytes = std::fs::read(&output_file)
-        .map_err(|e| format!("Failed to read extracted frame file: {}", e))?;
+    let frame_bytes = match run_extract(timestamp_sec) {
+        Ok(bytes) => bytes,
+        Err(_) if timestamp_sec > 0.1 => run_extract(0.0)?,
+        Err(e) => return Err(e),
+    };
 
     let b64 = encode_base64(&frame_bytes);
     Ok(format!("data:image/jpeg;base64,{}", b64))

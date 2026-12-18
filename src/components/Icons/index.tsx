@@ -737,6 +737,13 @@ export const Share2: React.FC<IconProps> = ({ size = 24, color = 'currentColor',
   </svg>
 );
 
+export const MousePointer: React.FC<IconProps> = ({ size = 24, color = 'currentColor', strokeWidth = 2, className, ...props }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" className={className} {...props}>
+    <path d="M3 3l7.07 16.97 2.51-7.39 7.39-2.51L3 3z" />
+    <path d="M13 13l6 6" />
+  </svg>
+);
+
 export const Grid3X3: React.FC<IconProps> = Grid;
 export const AlertTriangle: React.FC<IconProps> = AlertCircle;
 
@@ -749,7 +756,7 @@ const allIcons = {
   Upload, Grid, List, Plus, Trash2, Search, RotateCcw, Check, Scissors, Wand2, Tv, ArrowRight, Gauge, Cpu, Settings, Magnet,
   FilePlus, Save, SaveAll, Keyboard, Command, Info, Undo2, Redo2,
   ArrowLeft, ArrowUp, ArrowDown, MoveRight, Sun, Moon, Palette, Thermometer,
-  Diamond, RotateCw, Move, AlignLeft, AlignCenter, AlignRight, Subtitles, Loader2, Compass,
+  Diamond, RotateCw, Move, MousePointer, AlignLeft, AlignCenter, AlignRight, Subtitles, Loader2, Compass,
   Radio, Square, MicOff, Activity, Pipette, BarChart2, ShieldCheck, Link
 };
 

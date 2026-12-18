@@ -62,6 +62,56 @@ impl Default for SyncMode {
     }
 }
 
+/// Resolution preset for project canvas & sequence configuration
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResolutionPreset {
+    #[serde(rename = "landscape_16_9", alias = "Landscape16_9", alias = "16:9")]
+    Landscape16_9,
+    #[serde(rename = "vertical_9_16", alias = "Vertical9_16", alias = "9:16")]
+    Vertical9_16,
+    #[serde(rename = "portrait_4_5", alias = "Portrait4_5", alias = "4:5")]
+    Portrait4_5,
+    #[serde(rename = "square_1_1", alias = "Square1_1", alias = "1:1")]
+    Square1_1,
+    #[serde(rename = "ultrawide_21_9", alias = "Ultrawide21_9", alias = "21:9")]
+    Ultrawide21_9,
+    #[serde(rename = "custom", alias = "Custom")]
+    Custom,
+}
+
+impl Default for ResolutionPreset {
+    fn default() -> Self {
+        ResolutionPreset::Landscape16_9
+    }
+}
+
+/// How source clips with mismatched aspect ratios adapt to the project canvas
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScalingMode {
+    #[serde(rename = "fit_letterbox", alias = "FitLetterbox", alias = "fit")]
+    FitLetterbox,
+    #[serde(rename = "fill_crop", alias = "FillCrop", alias = "fill", alias = "crop")]
+    FillCrop,
+    #[serde(rename = "stretch", alias = "Stretch")]
+    Stretch,
+}
+
+impl Default for ScalingMode {
+    fn default() -> Self {
+        ScalingMode::FitLetterbox
+    }
+}
+
+/// Enforces even pixel dimensions (required by H.264/H.265 YUV420p encoders) above `min_val`.
+pub fn normalize_even_dimension(val: u32, min_val: u32) -> u32 {
+    let clamped = val.max(min_val);
+    if clamped % 2 == 0 {
+        clamped
+    } else {
+        clamped + 1
+    }
+}
+
 /// Metadata extracted from a media clip file
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +121,14 @@ pub struct ClipMetadata {
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_vertical: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_degrees: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub framerate: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -271,6 +329,14 @@ pub struct AudioProcessingSettings {
     pub ceiling_db: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub denoise_use_float32: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_in_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_out_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_in_curve: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_out_curve: Option<String>,
 }
 
 /// Multi-track dynamic sidechain ducking configuration
@@ -836,6 +902,14 @@ pub struct Clip {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_fade_in_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_fade_out_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_fade_in_curve: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_fade_out_curve: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyframe_tracks: Option<Vec<KeyframeTrack>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_profile: Option<SpeedProfile>,
@@ -940,6 +1014,10 @@ impl Clip {
             position_y: None,
             rotation: None,
             opacity: None,
+            video_fade_in_seconds: None,
+            video_fade_out_seconds: None,
+            video_fade_in_curve: None,
+            video_fade_out_curve: None,
             keyframe_tracks: None,
             speed_profile: None,
             lens_effects: None,
@@ -1370,6 +1448,14 @@ pub struct MediaAsset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_vertical: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_degrees: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framerate: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<u32>,
@@ -1420,6 +1506,12 @@ pub struct TimelineProject {
     #[serde(default = "default_height")]
     pub height: u32,
     #[serde(default)]
+    pub preset: ResolutionPreset,
+    #[serde(default = "default_true_val")]
+    pub aspect_ratio_locked: bool,
+    #[serde(default)]
+    pub scaling_mode: ScalingMode,
+    #[serde(default)]
     pub duration_ms: i64,
     #[serde(default)]
     pub tracks: Vec<MediaTrack>,
@@ -1434,6 +1526,11 @@ pub struct TimelineProject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_grading: Option<ColorGradingProfile>,
 }
+
+/// Alias aligning sequence/project configuration terminology
+pub type SequenceConfig = TimelineProject;
+/// Alias aligning project settings terminology
+pub type ProjectSettings = TimelineProject;
 
 fn default_fps() -> f64 {
     30.0
@@ -1460,6 +1557,9 @@ impl Default for TimelineProject {
             sample_rate: default_sample_rate(),
             width: default_width(),
             height: default_height(),
+            preset: ResolutionPreset::Landscape16_9,
+            aspect_ratio_locked: true,
+            scaling_mode: ScalingMode::FitLetterbox,
             duration_ms: 0,
             tracks: Vec::new(),
             transitions: Vec::new(),
@@ -1677,6 +1777,8 @@ pub struct ExportConfig {
     pub width: u32,
     #[serde(default = "default_height")]
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scaling_mode: Option<ScalingMode>,
     #[serde(default = "default_fps")]
     pub fps: f64,
     #[serde(default = "default_codec")]
