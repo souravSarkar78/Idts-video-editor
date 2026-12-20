@@ -278,6 +278,19 @@ export async function loadAudioBuffer(filePath: string): Promise<AudioBuffer | n
       let arrayBuffer: ArrayBuffer | null = null;
       let targetPath = filePath;
 
+      const readTauriAudioBuffer = async (p: string): Promise<ArrayBuffer | null> => {
+        const { invoke } = await import('@tauri-apps/api/core');
+        const res = await invoke<ArrayBuffer | Uint8Array | number[]>('read_audio_file', { path: p });
+        if (res instanceof ArrayBuffer && res.byteLength > 0) {
+          return res;
+        } else if (ArrayBuffer.isView(res) && res.byteLength > 0) {
+          return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength) as ArrayBuffer;
+        } else if (Array.isArray(res) && res.length > 0) {
+          return new Uint8Array(res).buffer;
+        }
+        return null;
+      };
+
       // 1. If in Tauri desktop, extract lightweight WAV for video containers or read audio bytes via binary IPC
       if (hasTauri) {
         try {
@@ -286,25 +299,13 @@ export async function loadAudioBuffer(filePath: string): Promise<AudioBuffer | n
             targetPath = await invoke<string>('extract_dsp_preview_audio', { path: filePath });
           }
 
-          const readPathAsBuffer = async (p: string): Promise<ArrayBuffer | null> => {
-            const res = await invoke<ArrayBuffer | Uint8Array | number[]>('read_audio_file', { path: p });
-            if (res instanceof ArrayBuffer && res.byteLength > 0) {
-              return res;
-            } else if (ArrayBuffer.isView(res) && res.byteLength > 0) {
-              return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength) as ArrayBuffer;
-            } else if (Array.isArray(res) && res.length > 0) {
-              return new Uint8Array(res).buffer;
-            }
-            return null;
-          };
-
           try {
-            arrayBuffer = await readPathAsBuffer(targetPath);
+            arrayBuffer = await readTauriAudioBuffer(targetPath);
           } catch (readErr) {
             // If direct WAV exceeds memory cap (>512MB) or cannot be read directly, downsample via cached FFmpeg preview
             if (!isVideoContainer) {
               targetPath = await invoke<string>('extract_dsp_preview_audio', { path: filePath });
-              arrayBuffer = await readPathAsBuffer(targetPath);
+              arrayBuffer = await readTauriAudioBuffer(targetPath);
             } else {
               throw readErr;
             }
@@ -343,8 +344,22 @@ export async function loadAudioBuffer(filePath: string): Promise<AudioBuffer | n
         registerRuntimeFloatDetection(filePath, headerInfo);
       }
 
-      // Decode PCM data into AudioBuffer
-      const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+      // Decode PCM data into AudioBuffer; if native WebView2 decode fails (e.g. WAVE_FORMAT_EXTENSIBLE
+      // 32-bit float WAV or unsupported container/codec), transcode to standard float32 WAV via FFmpeg.
+      let decoded: AudioBuffer;
+      try {
+        decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+      } catch (decodeErr) {
+        if (hasTauri && !isVideoContainer) {
+          const { invoke } = await import('@tauri-apps/api/core');
+          const previewWavPath = await invoke<string>('extract_dsp_preview_audio', { path: filePath });
+          const previewBuf = await readTauriAudioBuffer(previewWavPath);
+          if (!previewBuf) throw decodeErr;
+          decoded = await ctx.decodeAudioData(previewBuf.slice(0));
+        } else {
+          throw decodeErr;
+        }
+      }
 
       // Secondary runtime check: any sample > 1.001 confirms unclamped float headroom
       if (!headerInfo?.isFloat) {

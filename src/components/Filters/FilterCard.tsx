@@ -50,7 +50,9 @@ export const FilterCard: React.FC<FilterCardProps> = ({
     >
       {/* Square Thumbnail Image - CapCut style rounded corners */}
       <div
-        className={`relative aspect-square w-full rounded-2xl overflow-hidden bg-[#161820] transition-all duration-200 shadow-md ${
+        className={`relative aspect-square w-full overflow-hidden bg-[#161820] transition-all duration-200 shadow-md ${
+          cardScale === 'large' ? 'rounded-2xl' : 'rounded-xl'
+        } ${
           isActive
             ? 'ring-2 ring-[#38BDF8] shadow-[0_0_16px_rgba(56, 189, 248,0.45)]'
             : 'border border-[#282C37]/60 group-hover:border-[#4B5568] group-hover:shadow-lg'

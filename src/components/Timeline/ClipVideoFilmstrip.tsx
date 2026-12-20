@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { Film } from 'lucide-react';
 import { isTauri, tauriInvoke } from '../../store/timelineStore';
-import { FilmstripBatchReadyPayload } from '../../types/ipc';
+import { FilmstripBatchReadyPayload, FilmstripFrameEntry } from '../../types/ipc';
 import { formatTimecode } from '../../utils/timecode';
 import {
   getNearestCachedFrame,
@@ -12,6 +12,7 @@ import {
   resolveLocalAssetSrc,
   subscribeFrameCache,
   ensureFilmstripEventListeners,
+  normalizeFramePathKey,
 } from '../../utils/frameCacheService';
 
 interface ClipVideoFilmstripProps {
@@ -25,6 +26,9 @@ interface ClipVideoFilmstripProps {
   visibleTimeRange?: { startSec: number; endSec: number };
   clipStartSec?: number;
 }
+
+// Track already-requested on-demand viewport timestamps across clip re-renders
+const requestedViewportStripKeys = new Set<string>();
 
 // Throttle concurrent hidden <video> sample decoders across all timeline clips to prevent WebView2 OOM
 const MAX_CONCURRENT_FILMSTRIP_DECODES = 2;
@@ -73,6 +77,9 @@ export const ClipVideoFilmstrip: React.FC<ClipVideoFilmstripProps> = React.memo(
   // Otherwise, each tile is roughly 16:9 thumbnail size (~80px).
   const isFrameLevel = pxPerFrame >= 24;
   const tileWidth = isFrameLevel ? pxPerFrame : Math.max(48, Math.min(aspectTileWidth, 84));
+  const tileDurationSec = tileWidth / Math.max(0.01, pxPerSec);
+  const sourceTotalDur = Math.max(durationSeconds, totalDurationSeconds);
+  const maxClipSourceTime = inPointSeconds + Math.max(0, durationSeconds - 0.05);
 
   // Viewport windowing: only compute tiles that overlap the screen
   let windowStartPx = 0;
@@ -93,7 +100,7 @@ export const ClipVideoFilmstrip: React.FC<ClipVideoFilmstripProps> = React.memo(
   }
 
   // Revision state triggered when new frames or posters are added to global cache
-  const [, setCacheRev] = useState(0);
+  const [cacheRev, setCacheRev] = useState(0);
   const [failedSrcs, setFailedSrcs] = useState<Record<string, boolean>>({});
   const isCancelledRef = useRef(false);
 
@@ -112,13 +119,13 @@ export const ClipVideoFilmstrip: React.FC<ClipVideoFilmstripProps> = React.memo(
     if (!filePath || durationSeconds <= 0) return;
 
     let cleanupVideo: (() => void) | null = null;
-    const sourceTotalDur = Math.max(durationSeconds, totalDurationSeconds);
 
     const extractSamplesFallbackWeb = async () => {
       const minT = 0;
+      const stepSec = Math.max(5, Math.ceil(sourceTotalDur / 24 / 5) * 5);
       const missingTimes: number[] = [];
-      for (let t = minT; t < sourceTotalDur; t += 5) {
-        if (!getNearestCachedFrame(filePath, t, 2.5)) {
+      for (let t = minT; t < sourceTotalDur; t += stepSec) {
+        if (!getNearestCachedFrame(filePath, t, stepSec * 0.45)) {
           missingTimes.push(t);
         }
         if (missingTimes.length >= 24) break;
@@ -245,9 +252,80 @@ export const ClipVideoFilmstrip: React.FC<ClipVideoFilmstripProps> = React.memo(
       isCancelledRef.current = true;
       if (cleanupVideo) cleanupVideo();
     };
-  }, [filePath, totalDurationSeconds]);
+  }, [filePath, sourceTotalDur]);
+
+  // On-demand zoom-aware viewport extraction: fills visible tiles when zoomed in (< 5s/tile)
+  // or when scrolled to a section not yet covered by background 5s chunk extraction.
+  useEffect(() => {
+    if (!isTauri || !filePath || durationSeconds <= 0 || endTileIdx <= startTileIdx) return;
+
+    const isZoomedInPast5s = tileDurationSec < 4.8;
+    const desiredToleranceSec = isZoomedInPast5s
+      ? Math.max(0.15, tileDurationSec * 0.48)
+      : Math.max(2.6, Math.min(28, tileDurationSec * 0.48));
+    const debounceMs = isZoomedInPast5s ? 220 : 900;
+
+    const normKey = normalizeFramePathKey(filePath);
+    const missingTimestamps: number[] = [];
+    const seenTenths = new Set<number>();
+
+    for (let index = startTileIdx; index < endTileIdx; index++) {
+      const rawT = inPointSeconds + ((index + 0.5) * tileWidth) / pxPerSec;
+      const frameTime = Math.min(maxClipSourceTime, Math.max(inPointSeconds, rawT));
+      if (getNearestCachedFrame(filePath, frameTime, desiredToleranceSec)) {
+        continue;
+      }
+      const tenths = Math.round(frameTime * 10);
+      const reqKey = `${normKey}@${tenths}`;
+      if (seenTenths.has(tenths) || requestedViewportStripKeys.has(reqKey)) {
+        continue;
+      }
+      seenTenths.add(tenths);
+      missingTimestamps.push(tenths / 10);
+      if (missingTimestamps.length >= 24) break;
+    }
+
+    if (missingTimestamps.length === 0) return;
+
+    const timer = setTimeout(() => {
+      if (isCancelledRef.current) return;
+      for (const ts of missingTimestamps) {
+        requestedViewportStripKeys.add(`${normKey}@${Math.round(ts * 10)}`);
+      }
+      ensureFilmstripEventListeners();
+      tauriInvoke<FilmstripFrameEntry[]>('extract_filmstrip_frames', {
+        filePath,
+        timestampsSec: missingTimestamps,
+      })
+        .then((entries) => {
+          if (!Array.isArray(entries) || entries.length === 0) return;
+          setCachedFramesBatch(
+            filePath,
+            entries.map((e) => ({
+              timestampSec: e.timestampSec,
+              imagePathOrUrl: e.imagePath,
+            }))
+          );
+        })
+        .catch(() => {});
+    }, debounceMs);
+
+    return () => clearTimeout(timer);
+  }, [
+    filePath,
+    inPointSeconds,
+    durationSeconds,
+    pxPerSec,
+    tileWidth,
+    tileDurationSec,
+    maxClipSourceTime,
+    startTileIdx,
+    endTileIdx,
+    cacheRev,
+  ]);
 
   const poster = getFilePoster(filePath);
+  const maxRenderToleranceSec = Math.max(tileDurationSec * 1.5, 30);
 
   return (
     <div
@@ -256,12 +334,15 @@ export const ClipVideoFilmstrip: React.FC<ClipVideoFilmstripProps> = React.memo(
     >
       {visibleIndices.map((index) => {
         // Precise source timestamp for this tile (inPointSeconds ensures split/cut parts show exact sub-ranges)
-        const frameTime = inPointSeconds + ((index + 0.5) * tileWidth) / pxPerSec;
+        const rawFrameTime = inPointSeconds + ((index + 0.5) * tileWidth) / pxPerSec;
+        const frameTime = Math.min(maxClipSourceTime, Math.max(inPointSeconds, rawFrameTime));
         const tileLeft = index * tileWidth;
 
-        // Match nearest cached 5-second source frame, falling back to poster only before first 5s batch arrives
+        // Match nearest cached frame within zoom-scaled tolerance (never stretch a single 0s/55s frame across an entire long clip)
         let imgUrl: string | undefined =
-          getNearestCachedFrame(filePath, frameTime, Infinity) || poster || undefined;
+          getNearestCachedFrame(filePath, frameTime, maxRenderToleranceSec) ||
+          (frameTime <= 10 ? poster : null) ||
+          undefined;
         if (imgUrl && failedSrcs[imgUrl]) {
           imgUrl = undefined;
         }

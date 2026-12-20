@@ -342,7 +342,7 @@ export const FiltersPanel: React.FC = () => {
       <div className="flex-1 flex overflow-hidden">
         {/* Left Drawer Navigation Tree (Collapsible) */}
         {isSidebarOpen && (
-          <div className="w-40 border-r border-[#222630] bg-[#14161C] flex flex-col shrink-0 transition-all duration-200">
+          <div className="w-36 border-r border-[#222630] bg-[#14161C] flex flex-col shrink-0 transition-all duration-200">
             {/* Tree Header */}
             <div className="p-2 border-b border-[#222630]/60 flex items-center justify-between">
               <span className="text-[10px] font-mono uppercase tracking-wider text-[#64748B]">
@@ -466,16 +466,16 @@ export const FiltersPanel: React.FC = () => {
           </div>
 
           {/* Grid Container */}
-          <div className="flex-1 overflow-y-auto p-4 custom-scrollbar">
+          <div className="flex-1 overflow-y-auto p-2.5 custom-scrollbar">
             {filteredPresets.length > 0 ? (
               <div
                 className="grid transition-all duration-200"
                 style={{
                   gridTemplateColumns:
                     cardScale === 'large'
-                      ? 'repeat(auto-fill, minmax(145px, 1fr))'
-                      : 'repeat(auto-fill, minmax(96px, 1fr))',
-                  gap: cardScale === 'large' ? '18px 14px' : '14px 10px',
+                      ? 'repeat(auto-fill, minmax(136px, 1fr))'
+                      : 'repeat(auto-fill, minmax(72px, 1fr))',
+                  gap: cardScale === 'large' ? '16px 12px' : '12px 8px',
                 }}
               >
                 {filteredPresets.map((preset) => {

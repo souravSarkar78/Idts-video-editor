@@ -2466,7 +2466,12 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
               };
             }
             updatedAssets[targetIndex] = updatedAsset;
-            if (updatedAsset.mediaType === 'video' && updatedAsset.filePath && isTauri) {
+            if (
+              status === 'ready' &&
+              updatedAsset.mediaType === 'video' &&
+              updatedAsset.filePath &&
+              isTauri
+            ) {
               triggerProjectFilmstrips([
                 { filePath: updatedAsset.filePath, durationSeconds: updatedAsset.durationSeconds },
               ]);
@@ -6980,7 +6985,28 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
         resolution,
       });
 
-      const safePath = proxyPath || undefined;
+      const wasCancelled = get().proxyStatus[filePath] === 'cancelled';
+      if (wasCancelled || !proxyPath || typeof proxyPath !== 'string' || proxyPath.trim().length === 0) {
+        set((state) => ({
+          proxyProgress: { ...state.proxyProgress, [filePath]: 0 },
+          proxyStatus: {
+            ...state.proxyStatus,
+            [filePath]: wasCancelled ? 'cancelled' : 'error',
+          },
+          assets: state.assets.map((a) =>
+            a.filePath === filePath ? { ...a, proxyPath: undefined, hasProxy: false } : a
+          ),
+          tracks: state.tracks.map((t) => ({
+            ...t,
+            clips: t.clips.map((c) =>
+              c.filePath === filePath ? { ...c, proxyPath: undefined, hasProxy: false } : c
+            ),
+          })),
+        }));
+        return null;
+      }
+
+      const safePath = proxyPath;
       set((state) => ({
         proxyProgress: { ...state.proxyProgress, [filePath]: 100 },
         proxyStatus: { ...state.proxyStatus, [filePath]: 'completed' },
@@ -7000,10 +7026,20 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
         get().proxyStatus[filePath] === 'cancelled' ||
         String(err).toLowerCase().includes('cancelled');
       set((state) => ({
+        proxyProgress: { ...state.proxyProgress, [filePath]: 0 },
         proxyStatus: {
           ...state.proxyStatus,
           [filePath]: wasCancelled ? 'cancelled' : 'error',
         },
+        assets: state.assets.map((a) =>
+          a.filePath === filePath ? { ...a, proxyPath: undefined, hasProxy: false } : a
+        ),
+        tracks: state.tracks.map((t) => ({
+          ...t,
+          clips: t.clips.map((c) =>
+            c.filePath === filePath ? { ...c, proxyPath: undefined, hasProxy: false } : c
+          ),
+        })),
       }));
       if (!wasCancelled) {
         throw err;
@@ -7014,6 +7050,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
 
   cancelClipProxy: async (filePath) => {
     set((state) => ({
+      proxyProgress: { ...state.proxyProgress, [filePath]: 0 },
       proxyStatus: { ...state.proxyStatus, [filePath]: 'cancelled' },
     }));
     if (isTauri) {
@@ -7085,12 +7122,22 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
           const payload = event.payload;
           if (!payload || !payload.path) return;
 
-          set((state) => ({
-            proxyProgress: { ...state.proxyProgress, [payload.path]: payload.progress },
-            proxyStatus: { ...state.proxyStatus, [payload.path]: payload.status },
-          }));
+          set((state) => {
+            // Ignore late FFmpeg stdout progress events after the user cancelled
+            if (state.proxyStatus[payload.path] === 'cancelled' && payload.status === 'transcoding') {
+              return state;
+            }
+            return {
+              proxyProgress: { ...state.proxyProgress, [payload.path]: payload.progress },
+              proxyStatus: { ...state.proxyStatus, [payload.path]: payload.status },
+            };
+          });
 
-          if (payload.status === 'completed' && payload.proxyPath) {
+          if (
+            payload.status === 'completed' &&
+            payload.proxyPath &&
+            get().proxyStatus[payload.path] !== 'cancelled'
+          ) {
             const pPath: string | undefined = payload.proxyPath || undefined;
             set((state) => ({
               assets: state.assets.map((a) =>

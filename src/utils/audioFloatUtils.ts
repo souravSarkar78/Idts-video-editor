@@ -201,6 +201,22 @@ export function dbToLinearGain(db: number): number {
   return Math.pow(10, db / 20);
 }
 
+export function applyCompressorTransfer(
+  linearAmp: number,
+  ratio: number = 1.0,
+  thresholdDb: number = -16.0
+): number {
+  if (!Number.isFinite(linearAmp) || linearAmp <= 0 || ratio <= 1.01) {
+    return Math.max(0, linearAmp);
+  }
+  const inDb = linearToDbfs(linearAmp);
+  if (inDb <= thresholdDb) {
+    return linearAmp;
+  }
+  const outDb = thresholdDb + (inDb - thresholdDb) / Math.max(1.0, ratio);
+  return dbToLinearGain(outDb);
+}
+
 /**
  * Analyzes waveform peaks under live gain and limiter settings to separate recoverable
  * > 0 dBFS 32-bit float headroom from true post-export AAC/16-bit clipping.
@@ -209,7 +225,8 @@ export function analyzeWaveformHeadroom(
   peaks: number[] | undefined | null,
   volumeDb: number = 0,
   dynamicsEnabled: boolean = false,
-  ceilingDb: number = -1.0
+  ceilingDb: number = -1.0,
+  compressorRatio: number = 1.0
 ): WaveformHeadroomAnalysis {
   if (!peaks || peaks.length === 0) {
     return {
@@ -243,8 +260,11 @@ export function analyzeWaveformHeadroom(
   const postGainMaxDb = linearToDbfs(postGainMaxLinear);
 
   const ceilingLinear = dynamicsEnabled ? dbToLinearGain(ceilingDb) : 1.0;
+  const compressedMaxLinear = dynamicsEnabled
+    ? applyCompressorTransfer(postGainMaxLinear, compressorRatio, -16.0)
+    : postGainMaxLinear;
   const effectiveOutputMaxLinear = dynamicsEnabled
-    ? Math.min(postGainMaxLinear, ceilingLinear)
+    ? Math.min(compressedMaxLinear, ceilingLinear)
     : postGainMaxLinear;
   const effectiveOutputMaxDb = linearToDbfs(effectiveOutputMaxLinear);
 

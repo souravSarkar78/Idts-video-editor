@@ -88,10 +88,69 @@ pub fn parse_resolution(resolution: &str) -> (u32, u32) {
 pub enum ProxyEncodeMode {
     /// Zero-copy NVIDIA CUDA pipeline: NVDEC decode -> scale_cuda VRAM resize -> h264_nvenc
     CudaZeroCopy,
+    /// CUDA NVDEC decode + GPU scale_cuda prescale -> hwdownload + lightweight rotate -> h264_nvenc
+    CudaPrescaleRotate(i32),
     /// Hybrid GPU encode: CPU decode/scale -> format=nv12 -> external GPU h264_nvenc
     NvencHybrid,
     /// Software CPU fallback (libx264 ultrafast) when no NVIDIA GPU is available
     CpuX264,
+}
+
+fn rotation_filter_expr(rotation_deg: i32) -> Option<&'static str> {
+    match rotation_deg {
+        90 => Some("transpose=2"),
+        180 => Some("hflip,vflip"),
+        270 => Some("transpose=1"),
+        _ => None,
+    }
+}
+
+fn push_cuda_decode_input_args(args: &mut Vec<String>, source_path: &str, strip_rotation: bool) {
+    if strip_rotation {
+        // Keep NVDEC zero-copy decode active and clear input displaymatrix so rotated frames are not double-rotated
+        args.extend([
+            "-noautorotate".to_string(),
+            "-display_rotation:v:0".to_string(),
+            "0".to_string(),
+        ]);
+    }
+    args.extend([
+        "-init_hw_device".to_string(),
+        "cuda=gpu:0".to_string(),
+        "-filter_hw_device".to_string(),
+        "gpu".to_string(),
+        "-hwaccel".to_string(),
+        "cuda".to_string(),
+        "-hwaccel_output_format".to_string(),
+        "cuda".to_string(),
+        "-hwaccel_device".to_string(),
+        "gpu".to_string(),
+        "-extra_hw_frames".to_string(),
+        "8".to_string(),
+        "-threads".to_string(),
+        "2".to_string(),
+        "-i".to_string(),
+        source_path.to_string(),
+    ]);
+}
+
+fn push_nvenc_proxy_encode_args(args: &mut Vec<String>) {
+    args.extend([
+        "-c:v".to_string(),
+        "h264_nvenc".to_string(),
+        "-gpu".to_string(),
+        "0".to_string(),
+        "-preset".to_string(),
+        "p1".to_string(),
+        "-rc".to_string(),
+        "constqp".to_string(),
+        "-qp".to_string(),
+        "26".to_string(),
+        "-g".to_string(),
+        "30".to_string(),
+        "-bf".to_string(),
+        "0".to_string(),
+    ]);
 }
 
 /// Constructs FFmpeg arguments for a specific proxy acceleration tier.
@@ -113,43 +172,33 @@ pub fn build_proxy_args_for_mode(
     match mode {
         ProxyEncodeMode::CudaZeroCopy => {
             // Bind CUDA context directly to discrete NVIDIA GPU (device 0) and decode/scale in VRAM
+            push_cuda_decode_input_args(&mut args, source_path, false);
             args.extend([
-                "-init_hw_device".to_string(),
-                "cuda=gpu:0".to_string(),
-                "-filter_hw_device".to_string(),
-                "gpu".to_string(),
-                "-hwaccel".to_string(),
-                "cuda".to_string(),
-                "-hwaccel_output_format".to_string(),
-                "cuda".to_string(),
-                "-hwaccel_device".to_string(),
-                "gpu".to_string(),
-                "-extra_hw_frames".to_string(),
-                "8".to_string(),
-                "-threads".to_string(),
-                "2".to_string(),
-                "-i".to_string(),
-                source_path.to_string(),
                 "-vf".to_string(),
                 format!(
                     "scale_cuda=w={}:h={}:interp_algo=bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:format=nv12",
                     resolution.0, resolution.1
                 ),
-                "-c:v".to_string(),
-                "h264_nvenc".to_string(),
-                "-gpu".to_string(),
-                "0".to_string(),
-                "-preset".to_string(),
-                "p1".to_string(),
-                "-rc".to_string(),
-                "constqp".to_string(),
-                "-qp".to_string(),
-                "26".to_string(),
-                "-g".to_string(),
-                "30".to_string(),
-                "-bf".to_string(),
-                "0".to_string(),
             ]);
+            push_nvenc_proxy_encode_args(&mut args);
+        }
+        ProxyEncodeMode::CudaPrescaleRotate(rot_deg) => {
+            push_cuda_decode_input_args(&mut args, source_path, true);
+            let (pre_w, pre_h) = if rot_deg == 90 || rot_deg == 270 {
+                (resolution.1, resolution.0)
+            } else {
+                resolution
+            };
+            let mut vf = format!(
+                "scale_cuda=w={}:h={}:interp_algo=bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:format=nv12,hwdownload,format=nv12",
+                pre_w, pre_h
+            );
+            if let Some(rot_filter) = rotation_filter_expr(rot_deg) {
+                vf.push(',');
+                vf.push_str(rot_filter);
+            }
+            args.extend(["-vf".to_string(), vf]);
+            push_nvenc_proxy_encode_args(&mut args);
         }
         ProxyEncodeMode::NvencHybrid => {
             // Explicit nv12 conversion ensures 10-bit / 4:2:2 clips still run on GTX NVENC
@@ -158,21 +207,8 @@ pub fn build_proxy_args_for_mode(
                 source_path.to_string(),
                 "-vf".to_string(),
                 format!("scale=-2:{},format=nv12", resolution.1),
-                "-c:v".to_string(),
-                "h264_nvenc".to_string(),
-                "-gpu".to_string(),
-                "0".to_string(),
-                "-preset".to_string(),
-                "p1".to_string(),
-                "-rc".to_string(),
-                "constqp".to_string(),
-                "-qp".to_string(),
-                "26".to_string(),
-                "-g".to_string(),
-                "30".to_string(),
-                "-bf".to_string(),
-                "0".to_string(),
             ]);
+            push_nvenc_proxy_encode_args(&mut args);
         }
         ProxyEncodeMode::CpuX264 => {
             args.extend([
@@ -227,6 +263,26 @@ pub fn build_proxy_args(
     )
 }
 
+fn select_proxy_modes(source_path: &str, use_hardware: bool) -> Vec<ProxyEncodeMode> {
+    if !use_hardware {
+        return vec![ProxyEncodeMode::CpuX264];
+    }
+    let rotation_deg = crate::engine::metadata::probe_video_rotation_degrees(source_path);
+    if rotation_deg != 0 {
+        vec![
+            ProxyEncodeMode::CudaPrescaleRotate(rotation_deg),
+            ProxyEncodeMode::NvencHybrid,
+            ProxyEncodeMode::CpuX264,
+        ]
+    } else {
+        vec![
+            ProxyEncodeMode::CudaZeroCopy,
+            ProxyEncodeMode::NvencHybrid,
+            ProxyEncodeMode::CpuX264,
+        ]
+    }
+}
+
 /// Generates a lightweight fast-decode proxy MP4 for the given source file synchronously
 pub fn generate_proxy(
     source_path: &str,
@@ -246,25 +302,12 @@ pub fn generate_proxy(
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let use_zero_copy_cuda = use_hardware
-        && crate::engine::metadata::probe_video_rotation_degrees(source_path) == 0;
-
-    let modes: &[ProxyEncodeMode] = if use_zero_copy_cuda {
-        &[
-            ProxyEncodeMode::CudaZeroCopy,
-            ProxyEncodeMode::NvencHybrid,
-            ProxyEncodeMode::CpuX264,
-        ]
-    } else if use_hardware {
-        &[ProxyEncodeMode::NvencHybrid, ProxyEncodeMode::CpuX264]
-    } else {
-        &[ProxyEncodeMode::CpuX264]
-    };
+    let modes = select_proxy_modes(source_path, use_hardware);
 
     let temp_output = format!("{}.tmp.mp4", output_path);
     let mut last_err = String::new();
 
-    for mode in modes {
+    for mode in &modes {
         let _ = std::fs::remove_file(&temp_output);
         let args = build_proxy_args_for_mode(source_path, &temp_output, resolution, *mode);
 
@@ -427,6 +470,10 @@ pub async fn create_proxy_task<R: Runtime>(
         }
     }
 
+    if let Ok(mut cancelled) = get_cancelled_jobs().lock() {
+        cancelled.remove(&source_path);
+    }
+
     let ffmpeg_bin = find_ffmpeg_executable()
         .ok_or_else(|| "Could not locate ffmpeg executable".to_string())?;
 
@@ -451,39 +498,31 @@ pub async fn create_proxy_task<R: Runtime>(
         },
     );
 
-    if let Ok(mut cancelled) = get_cancelled_jobs().lock() {
-        cancelled.remove(&source_path);
-    }
-
     let app_for_task = app.clone();
     let source_for_task = source_path.clone();
     let temp_for_task = temp_output.clone();
 
-    // Rotated clips (180/90/270 deg) must decode with autorotate (NvencHybrid) rather than -hwaccel_output_format cuda
-    let is_rotated = crate::engine::metadata::probe_video_rotation_degrees(&source_path) != 0;
-
     // Run blocking FFmpeg execution off Tokio async worker threads:
     // 1) Zero-copy CUDA NVDEC + scale_cuda + h264_nvenc (unrotated inputs)
-    // 2) Hybrid NVENC (NVDEC autorotate / format=nv12 + h264_nvenc) for rotated or non-NVDEC inputs
+    //    or CUDA NVDEC + scale_cuda prescale + hwdownload/rotate + h264_nvenc (rotated inputs)
+    // 2) Hybrid NVENC (CPU decode/scale + h264_nvenc) fallback
     // 3) Software libx264 fallback
     let final_res = tokio::task::spawn_blocking(move || {
-        let modes: &[ProxyEncodeMode] = if is_rotated {
-            &[ProxyEncodeMode::NvencHybrid, ProxyEncodeMode::CpuX264]
-        } else {
-            &[
-                ProxyEncodeMode::CudaZeroCopy,
-                ProxyEncodeMode::NvencHybrid,
-                ProxyEncodeMode::CpuX264,
-            ]
-        };
-        let mut last_err = String::from("Proxy transcode failed");
-
-        for &mode in modes {
-            let is_cancelled = get_cancelled_jobs()
+        let is_cancelled = || {
+            get_cancelled_jobs()
                 .lock()
                 .map(|c| c.contains(&source_for_task))
-                .unwrap_or(false);
-            if is_cancelled {
+                .unwrap_or(false)
+        };
+        if is_cancelled() {
+            return Err("Proxy generation cancelled by user".to_string());
+        }
+
+        let modes = select_proxy_modes(&source_for_task, true);
+        let mut last_err = String::from("Proxy transcode failed");
+
+        for &mode in &modes {
+            if is_cancelled() {
                 return Err("Proxy generation cancelled by user".to_string());
             }
 
@@ -497,8 +536,18 @@ pub async fn create_proxy_task<R: Runtime>(
                 &args,
                 total_duration_sec,
             ) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if is_cancelled() {
+                        let _ = std::fs::remove_file(&temp_for_task);
+                        return Err("Proxy generation cancelled by user".to_string());
+                    }
+                    return Ok(());
+                }
                 Err(err) => {
+                    if is_cancelled() {
+                        let _ = std::fs::remove_file(&temp_for_task);
+                        return Err("Proxy generation cancelled by user".to_string());
+                    }
                     eprintln!("[Proxy] {:?} failed ({}), trying next tier...", mode, err);
                     last_err = err;
                 }
@@ -509,12 +558,13 @@ pub async fn create_proxy_task<R: Runtime>(
     .await
     .map_err(|e| format!("Proxy task join failed: {}", e))?;
 
-    if let Ok(mut cancelled) = get_cancelled_jobs().lock() {
-        cancelled.remove(&source_path);
-    }
+    let was_cancelled = get_cancelled_jobs()
+        .lock()
+        .map(|mut cancelled| cancelled.remove(&source_path))
+        .unwrap_or(false);
 
     match final_res {
-        Ok(()) => {
+        Ok(()) if !was_cancelled => {
             if Path::new(&temp_output).exists() {
                 let _ = std::fs::rename(&temp_output, &target_path);
             }
@@ -530,16 +580,31 @@ pub async fn create_proxy_task<R: Runtime>(
             );
             Ok(target_path_str)
         }
-        Err(err) => {
+        Ok(()) => {
             let _ = std::fs::remove_file(&temp_output);
             let _ = app.emit(
                 "proxy-progress",
                 ProxyProgressEvent {
                     path: source_path.clone(),
                     progress: 0.0,
-                    status: "error".to_string(),
+                    status: "cancelled".to_string(),
                     proxy_path: None,
-                    error_message: Some(err.clone()),
+                    error_message: None,
+                },
+            );
+            Err("Proxy generation cancelled by user".to_string())
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&temp_output);
+            let is_cancel_err = was_cancelled || err.to_lowercase().contains("cancelled");
+            let _ = app.emit(
+                "proxy-progress",
+                ProxyProgressEvent {
+                    path: source_path.clone(),
+                    progress: 0.0,
+                    status: if is_cancel_err { "cancelled" } else { "error" }.to_string(),
+                    proxy_path: None,
+                    error_message: if is_cancel_err { None } else { Some(err.clone()) },
                 },
             );
             Err(err)
@@ -603,5 +668,67 @@ pub fn delete_proxy_files(source_path: &str) -> Result<(), String> {
         Ok(())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_proxy_args_cuda_zero_copy() {
+        let args = build_proxy_args_for_mode(
+            "input.mp4",
+            "out.mp4",
+            (1280, 720),
+            ProxyEncodeMode::CudaZeroCopy,
+        );
+        assert!(args.contains(&"-hwaccel".to_string()));
+        assert!(args.contains(&"cuda".to_string()));
+        assert!(args.contains(&"h264_nvenc".to_string()));
+        assert!(!args.contains(&"-noautorotate".to_string()));
+        let vf_idx = args.iter().position(|a| a == "-vf").unwrap();
+        assert!(args[vf_idx + 1].starts_with("scale_cuda=w=1280:h=720"));
+        assert!(!args[vf_idx + 1].contains("hwdownload"));
+    }
+
+    #[test]
+    fn test_build_proxy_args_cuda_prescale_rotate_180() {
+        let args = build_proxy_args_for_mode(
+            "input.mp4",
+            "out.mp4",
+            (1280, 720),
+            ProxyEncodeMode::CudaPrescaleRotate(180),
+        );
+        assert!(args.contains(&"-noautorotate".to_string()));
+        assert!(args.contains(&"-display_rotation:v:0".to_string()));
+        assert!(args.contains(&"-hwaccel_output_format".to_string()));
+        assert!(args.contains(&"h264_nvenc".to_string()));
+        let vf_idx = args.iter().position(|a| a == "-vf").unwrap();
+        assert!(args[vf_idx + 1].contains("scale_cuda=w=1280:h=720"));
+        assert!(args[vf_idx + 1].contains("hwdownload,format=nv12,hflip,vflip"));
+    }
+
+    #[test]
+    fn test_build_proxy_args_cuda_prescale_rotate_90_and_270_swap_bounds() {
+        let args_90 = build_proxy_args_for_mode(
+            "input.mp4",
+            "out.mp4",
+            (1280, 720),
+            ProxyEncodeMode::CudaPrescaleRotate(90),
+        );
+        let vf_90 = &args_90[args_90.iter().position(|a| a == "-vf").unwrap() + 1];
+        assert!(vf_90.contains("scale_cuda=w=720:h=1280"));
+        assert!(vf_90.ends_with(",hwdownload,format=nv12,transpose=2"));
+
+        let args_270 = build_proxy_args_for_mode(
+            "input.mp4",
+            "out.mp4",
+            (1280, 720),
+            ProxyEncodeMode::CudaPrescaleRotate(270),
+        );
+        let vf_270 = &args_270[args_270.iter().position(|a| a == "-vf").unwrap() + 1];
+        assert!(vf_270.contains("scale_cuda=w=720:h=1280"));
+        assert!(vf_270.ends_with(",hwdownload,format=nv12,transpose=1"));
     }
 }

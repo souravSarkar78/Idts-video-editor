@@ -19,6 +19,7 @@ import { useTimelineStore } from '../../store/timelineStore';
 import { Clip } from '../../types/ipc';
 import {
   analyzeWaveformHeadroom,
+  applyCompressorTransfer,
   dbToLinearGain,
   getClipFloatAudioInfo,
   subscribeRuntimeFloatDetection,
@@ -571,9 +572,10 @@ export const AdvancedAudioModal: React.FC = () => {
         analysisPeaks,
         volumeDb,
         dynamicsEnabled,
-        ceilingDb
+        ceilingDb,
+        compressorRatio
       ),
-    [analysisPeaks, volumeDb, dynamicsEnabled, ceilingDb]
+    [analysisPeaks, volumeDb, dynamicsEnabled, ceilingDb, compressorRatio]
   );
 
   // Sync live audition DSP parameters whenever controls change while auditioning
@@ -737,10 +739,12 @@ export const AdvancedAudioModal: React.FC = () => {
 
           const noise = getMicroNoise(x, 57);
           const spikeFactor = 0.85 + 0.15 * noise;
-          // Visual low-cut attenuation preview proportional to HPF cutoff frequency
+          // Visual low-cut & 3-band EQ attenuation/boost preview
           const hpVisualFactor = highPassEnabled
             ? Math.max(0.66, 1.0 - Math.min(1, Math.max(0.06, (highPassHz - 20) / 480)) * 0.34)
             : 1.0;
+          const eqVisualDb = bassGain * 0.25 + midGain * 0.35 + trebleGain * 0.2;
+          const eqVisualFactor = Math.abs(eqVisualDb) > 0.01 ? dbToLinearGain(eqVisualDb) : 1.0;
 
           const relSecAtX = (x / Math.max(1, cssW)) * durSec;
           let fadeMult = 1.0;
@@ -751,9 +755,12 @@ export const AdvancedAudioModal: React.FC = () => {
             fadeMult *= evalAudioFadeGain((durSec - relSecAtX) / fadeOutSeconds, fadeOutCurve);
           }
 
-          const scaledLinear = envelope * gainLinear * hpVisualFactor * fadeMult;
+          const scaledLinear = envelope * gainLinear * hpVisualFactor * eqVisualFactor * fadeMult;
+          const compressedLinear = dynamicsEnabled
+            ? applyCompressorTransfer(scaledLinear, compressorRatio, -16.0)
+            : scaledLinear;
           const effectiveLinear = dynamicsEnabled
-            ? Math.min(scaledLinear, limitLinear)
+            ? Math.min(compressedLinear, limitLinear)
             : scaledLinear;
 
           if (collectOverlays) {
@@ -914,6 +921,10 @@ export const AdvancedAudioModal: React.FC = () => {
     targetClip,
     analysisPeaks,
     volumeDb,
+    bassGain,
+    midGain,
+    trebleGain,
+    pan,
     highPassEnabled,
     highPassHz,
     dynamicsEnabled,
@@ -1191,6 +1202,11 @@ export const AdvancedAudioModal: React.FC = () => {
                     CEIL {ceilingDb.toFixed(1)} dB
                   </span>
                 )}
+                {Math.abs(pan) > 0.02 && (
+                  <span className="px-1.5 py-0.2 rounded bg-[#38BDF8]/15 text-[#38BDF8] border border-[#38BDF8]/30">
+                    PAN {pan < 0 ? `${Math.round(Math.abs(pan) * 100)}% L` : `${Math.round(pan * 100)}% R`}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -1344,7 +1360,6 @@ export const AdvancedAudioModal: React.FC = () => {
                   min={40}
                   max={500}
                   step={5}
-                  disabled={!highPassEnabled}
                   value={highPassHz}
                   onChange={(e) =>
                     patchProcessing({
@@ -1352,7 +1367,9 @@ export const AdvancedAudioModal: React.FC = () => {
                       highPassHz: Number(e.target.value),
                     })
                   }
-                  className="w-full h-1.5 bg-[#222630] rounded appearance-none cursor-pointer accent-[#38BDF8] disabled:opacity-40"
+                  className={`w-full h-1.5 bg-[#222630] rounded appearance-none cursor-pointer accent-[#38BDF8] transition-opacity ${
+                    highPassEnabled ? 'opacity-100' : 'opacity-45 hover:opacity-85'
+                  }`}
                 />
                 <div className="flex items-center gap-1 pt-0.5">
                   {[60, 80, 120, 180, 300].map((hz) => (
@@ -1409,7 +1426,6 @@ export const AdvancedAudioModal: React.FC = () => {
                   min={1.5}
                   max={12}
                   step={0.5}
-                  disabled={!dynamicsEnabled}
                   value={compressorRatio}
                   onChange={(e) =>
                     patchProcessing({
@@ -1417,7 +1433,9 @@ export const AdvancedAudioModal: React.FC = () => {
                       compressorRatio: Number(e.target.value),
                     })
                   }
-                  className="w-full h-1.5 bg-[#222630] rounded appearance-none cursor-pointer accent-[#10B981] disabled:opacity-40"
+                  className={`w-full h-1.5 bg-[#222630] rounded appearance-none cursor-pointer accent-[#10B981] transition-opacity ${
+                    dynamicsEnabled ? 'opacity-100' : 'opacity-45 hover:opacity-85'
+                  }`}
                 />
               </div>
 
@@ -1434,7 +1452,6 @@ export const AdvancedAudioModal: React.FC = () => {
                     min={-3.0}
                     max={-0.5}
                     step={0.1}
-                    disabled={!dynamicsEnabled}
                     value={ceilingDb}
                     onChange={(e) =>
                       patchProcessing({
@@ -1442,7 +1459,9 @@ export const AdvancedAudioModal: React.FC = () => {
                         ceilingDb: Number(e.target.value),
                       })
                     }
-                    className="flex-1 h-1.5 bg-[#222630] rounded appearance-none cursor-pointer accent-[#10B981] disabled:opacity-40"
+                    className={`flex-1 h-1.5 bg-[#222630] rounded appearance-none cursor-pointer accent-[#10B981] transition-opacity ${
+                      dynamicsEnabled ? 'opacity-100' : 'opacity-45 hover:opacity-85'
+                    }`}
                   />
                   <div className="flex items-center gap-1 shrink-0">
                     {[-3.0, -2.0, -1.0].map((ceil) => (
@@ -1472,34 +1491,31 @@ export const AdvancedAudioModal: React.FC = () => {
                   4. 3-Band Tone EQ &amp; Stereo Pan
                 </span>
                 <div className="flex items-center gap-1">
-                  <button
-                    onClick={() => handleApplyEqPreset(0, 0, 0)}
-                    className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border cursor-pointer ${
-                      bassGain === 0 && midGain === 0 && trebleGain === 0
-                        ? 'bg-[#38BDF8]/15 border-[#38BDF8]/40 text-[#38BDF8]'
-                        : 'bg-[#171A23] border-[#252A38] text-[#8A92A6] hover:text-white'
-                    }`}
-                  >
-                    Flat
-                  </button>
-                  <button
-                    onClick={() => handleApplyEqPreset(-2.0, 2.5, 3.5)}
-                    className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-[#171A23] border border-[#252A38] text-[#8A92A6] hover:text-[#38BDF8] cursor-pointer"
-                  >
-                    Vocal
-                  </button>
-                  <button
-                    onClick={() => handleApplyEqPreset(4.5, 0, -1.0)}
-                    className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-[#171A23] border border-[#252A38] text-[#8A92A6] hover:text-[#38BDF8] cursor-pointer"
-                  >
-                    Bass+
-                  </button>
-                  <button
-                    onClick={() => handleApplyEqPreset(2.0, 3.0, -3.0)}
-                    className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-[#171A23] border border-[#252A38] text-[#8A92A6] hover:text-[#38BDF8] cursor-pointer"
-                  >
-                    Warm Radio
-                  </button>
+                  {[
+                    { label: 'Flat', b: 0, m: 0, t: 0 },
+                    { label: 'Vocal', b: -2.0, m: 2.5, t: 3.5 },
+                    { label: 'Bass+', b: 4.5, m: 0, t: -1.0 },
+                    { label: 'Warm Radio', b: 2.0, m: 3.0, t: -3.0 },
+                  ].map((eqPreset) => {
+                    const isMatch =
+                      Math.abs(bassGain - eqPreset.b) < 0.05 &&
+                      Math.abs(midGain - eqPreset.m) < 0.05 &&
+                      Math.abs(trebleGain - eqPreset.t) < 0.05;
+                    return (
+                      <button
+                        key={eqPreset.label}
+                        type="button"
+                        onClick={() => handleApplyEqPreset(eqPreset.b, eqPreset.m, eqPreset.t)}
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border cursor-pointer transition-colors ${
+                          isMatch
+                            ? 'bg-[#38BDF8]/15 border-[#38BDF8]/40 text-[#38BDF8]'
+                            : 'bg-[#171A23] border-[#252A38] text-[#8A92A6] hover:text-[#38BDF8]'
+                        }`}
+                      >
+                        {eqPreset.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 

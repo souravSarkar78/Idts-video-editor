@@ -549,6 +549,146 @@ pub fn compute_60s_chunk_starts(duration_sec: f64) -> Vec<u64> {
     chunks
 }
 
+/// Reads the covered duration (in seconds) stored in `.complete_5s`.
+/// Legacy `"ok"` sentinels return `None` so incomplete caches self-heal automatically.
+fn read_complete_5s_duration(clip_dir: &Path) -> Option<f64> {
+    let text = std::fs::read_to_string(clip_dir.join(".complete_5s")).ok()?;
+    let val = text.trim().parse::<f64>().ok()?;
+    if val.is_finite() && val > 0.0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Checks whether a 60-second chunk has all expected 5-second frames on disk.
+/// Checking both the chunk start and the +5s frame prevents Pass 1 anchor frames
+/// from marking an unfinished chunk as complete.
+fn is_chunk_5s_complete(clip_dir: &Path, chunk_start: u64, duration_sec: f64) -> bool {
+    let first_frame = clip_dir.join(format!("f_{:06}.jpg", chunk_start));
+    if !first_frame.exists() {
+        return false;
+    }
+    let second_sec = chunk_start + 5;
+    if (second_sec as f64) + 1.0 < duration_sec {
+        let second_frame = clip_dir.join(format!("f_{:06}.jpg", second_sec));
+        if !second_frame.exists() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks whether the 5-second filmstrip cache covers `expected_dur`.
+fn is_5s_cache_complete(
+    clip_dir: &Path,
+    expected_dur: f64,
+    existing_frames: &[FilmstripFrameEntry],
+) -> bool {
+    if existing_frames.is_empty() {
+        return false;
+    }
+    let Some(done_dur) = read_complete_5s_duration(clip_dir) else {
+        return false;
+    };
+    if expected_dur > 0.0 && done_dur + 1.0 < expected_dur {
+        return false;
+    }
+    let check_dur = expected_dur.max(done_dur);
+    for chunk_start in compute_60s_chunk_starts(check_dur) {
+        if !is_chunk_5s_complete(clip_dir, chunk_start, check_dur) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fast single-frame anchor extraction for Pass 1 coarse overview (1 frame per 60s chunk).
+fn extract_anchor_5s_frame(
+    ffmpeg_bin: &Path,
+    source_path: &str,
+    clip_dir: &Path,
+    timestamp_sec: u64,
+) -> Option<FilmstripFrameEntry> {
+    let final_file = clip_dir.join(format!("f_{:06}.jpg", timestamp_sec));
+    if final_file.exists()
+        && std::fs::metadata(&final_file)
+            .map(|m| m.len() > 100)
+            .unwrap_or(false)
+    {
+        return Some(FilmstripFrameEntry {
+            timestamp_sec: timestamp_sec as f64,
+            image_path: final_file.to_string_lossy().to_string(),
+        });
+    }
+
+    let unique_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp_file = clip_dir.join(format!("_anchor_{}_{}.tmp.jpg", timestamp_sec, unique_id));
+    let temp_str = temp_file.to_string_lossy().to_string();
+    let ss_str = format!("{}", timestamp_sec);
+
+    let mut cmd = std::process::Command::new(ffmpeg_bin);
+    cmd.args([
+        "-y",
+        "-threads",
+        "2",
+        "-ss",
+        &ss_str,
+        "-i",
+        source_path,
+        "-an",
+        "-sn",
+        "-dn",
+        "-vframes",
+        "1",
+        "-vf",
+        "scale=144:-2:force_original_aspect_ratio=decrease",
+        "-q:v",
+        "7",
+        &temp_str,
+    ]);
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000 | 0x00004000);
+    }
+
+    let ok = cmd
+        .output()
+        .map(|o| {
+            o.status.success()
+                && std::fs::metadata(&temp_file)
+                    .map(|m| m.len() > 100)
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+
+    if !ok {
+        let _ = std::fs::remove_file(&temp_file);
+        return None;
+    }
+
+    if std::fs::rename(&temp_file, &final_file).is_err() {
+        if !final_file.exists() {
+            let _ = std::fs::copy(&temp_file, &final_file);
+        }
+        let _ = std::fs::remove_file(&temp_file);
+    }
+
+    if final_file.exists() {
+        Some(FilmstripFrameEntry {
+            timestamp_sec: timestamp_sec as f64,
+            image_path: final_file.to_string_lossy().to_string(),
+        })
+    } else {
+        None
+    }
+}
+
 fn load_cached_5s_frames(clip_dir: &Path) -> Vec<FilmstripFrameEntry> {
     let mut entries = Vec::new();
     let Ok(read_dir) = std::fs::read_dir(clip_dir) else {
@@ -647,7 +787,11 @@ fn run_chunk_5s_extraction(
             }
             let abs_sec = chunk_start_sec + idx * 5;
             let final_file = clip_dir.join(format!("f_{:06}.jpg", abs_sec));
-            if std::fs::rename(&staged, &final_file).is_err() {
+            let already_exists = final_file.exists()
+                && std::fs::metadata(&final_file)
+                    .map(|m| m.len() > 100)
+                    .unwrap_or(false);
+            if !already_exists && std::fs::rename(&staged, &final_file).is_err() {
                 if !final_file.exists() {
                     let _ = std::fs::copy(&staged, &final_file);
                 }
@@ -691,9 +835,9 @@ pub fn ensure_project_filmstrips<R: Runtime>(
         let clip_dir = get_clip_temp_filmstrip_dir(file_hash);
         let _ = std::fs::create_dir_all(&clip_dir);
 
-        let complete_sentinel = clip_dir.join(".complete_5s");
         let existing_frames = load_cached_5s_frames(&clip_dir);
-        let is_complete = complete_sentinel.exists() && !existing_frames.is_empty();
+        let req_dur = req.duration_seconds.unwrap_or(0.0);
+        let is_complete = is_5s_cache_complete(&clip_dir, req_dur, &existing_frames);
 
         if !existing_frames.is_empty() {
             let payload = FilmstripBatchReadyPayload {
@@ -718,7 +862,7 @@ pub fn ensure_project_filmstrips<R: Runtime>(
         clips_to_generate.push((
             trimmed,
             file_hash,
-            req.duration_seconds.unwrap_or(0.0),
+            req_dur,
             clip_dir,
         ));
     }
@@ -738,32 +882,50 @@ pub fn ensure_project_filmstrips<R: Runtime>(
             return;
         };
 
+        struct AnchorJob {
+            file_path: String,
+            clip_dir: PathBuf,
+            timestamp_sec: u64,
+        }
+
         struct ChunkJob {
             file_path: String,
             file_hash: u64,
             clip_dir: PathBuf,
             chunk_start: u64,
+            total_dur: f64,
         }
 
+        let mut anchor_jobs: Vec<AnchorJob> = Vec::new();
         let mut all_jobs: Vec<ChunkJob> = Vec::new();
         let mut remaining_chunks_per_clip: HashMap<u64, usize> = HashMap::new();
 
         for (file_path, file_hash, req_dur, clip_dir) in &clips_to_generate {
-            let dur = if *req_dur > 0.0 {
+            let probed_dur = probe_clip_lightweight(file_path)
+                .map(|m| m.duration_seconds)
+                .unwrap_or(0.0);
+            let dur = if probed_dur > 0.0 {
+                probed_dur.max(*req_dur)
+            } else if *req_dur > 0.0 {
                 *req_dur
             } else {
-                probe_clip_lightweight(file_path)
-                    .map(|m| m.duration_seconds)
-                    .unwrap_or(30.0)
+                30.0
             };
 
             let chunk_starts = compute_60s_chunk_starts(dur);
             let mut missing_chunks = 0usize;
 
             for chunk_start in chunk_starts {
-                let first_chunk_frame = clip_dir.join(format!("f_{:06}.jpg", chunk_start));
-                if first_chunk_frame.exists() {
+                if is_chunk_5s_complete(clip_dir, chunk_start, dur) {
                     continue;
+                }
+                let anchor_file = clip_dir.join(format!("f_{:06}.jpg", chunk_start));
+                if !anchor_file.exists() {
+                    anchor_jobs.push(AnchorJob {
+                        file_path: file_path.clone(),
+                        clip_dir: clip_dir.clone(),
+                        timestamp_sec: chunk_start,
+                    });
                 }
                 missing_chunks += 1;
                 all_jobs.push(ChunkJob {
@@ -771,11 +933,12 @@ pub fn ensure_project_filmstrips<R: Runtime>(
                     file_hash: *file_hash,
                     clip_dir: clip_dir.clone(),
                     chunk_start,
+                    total_dur: dur,
                 });
             }
 
             if missing_chunks == 0 {
-                let _ = std::fs::write(clip_dir.join(".complete_5s"), b"ok");
+                let _ = std::fs::write(clip_dir.join(".complete_5s"), format!("{:.2}", dur));
                 let final_frames = load_cached_5s_frames(clip_dir);
                 let _ = app_clone.emit(
                     "filmstrip-batch-ready",
@@ -801,12 +964,51 @@ pub fn ensure_project_filmstrips<R: Runtime>(
         let cpu_count = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let worker_count = all_jobs.len().min((cpu_count / 2).clamp(2, 4));
+        let worker_count = (cpu_count / 2).clamp(2, 4);
+
+        // Pass 1: Fast-seek 1 anchor frame per 60s chunk across the whole clip so zoomed-out tracks populate in ~1-2s
+        if !anchor_jobs.is_empty() {
+            let anchor_workers = anchor_jobs.len().min(worker_count);
+            let next_anchor_idx = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..anchor_workers {
+                    let jobs_ref = &anchor_jobs;
+                    let idx_ref = &next_anchor_idx;
+                    let ffmpeg_ref = &ffmpeg_bin;
+                    let app_ref = &app_clone;
+                    scope.spawn(move || loop {
+                        let idx = idx_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= jobs_ref.len() {
+                            break;
+                        }
+                        let job = &jobs_ref[idx];
+                        if let Some(entry) = extract_anchor_5s_frame(
+                            ffmpeg_ref,
+                            &job.file_path,
+                            &job.clip_dir,
+                            job.timestamp_sec,
+                        ) {
+                            let _ = app_ref.emit(
+                                "filmstrip-frame-ready",
+                                &FilmstripFrameReadyPayload {
+                                    file_path: job.file_path.clone(),
+                                    timestamp_sec: entry.timestamp_sec,
+                                    image_path: entry.image_path,
+                                },
+                            );
+                        }
+                    });
+                }
+            });
+        }
+
+        // Pass 2: Extract full 5-second filmstrip chunks progressively
+        let chunk_workers = all_jobs.len().min(worker_count);
         let next_job_idx = AtomicUsize::new(0);
         let completion_lock = Mutex::new(remaining_chunks_per_clip);
 
         std::thread::scope(|scope| {
-            for _ in 0..worker_count {
+            for _ in 0..chunk_workers {
                 let jobs_ref = &all_jobs;
                 let idx_ref = &next_job_idx;
                 let comp_ref = &completion_lock;
@@ -847,7 +1049,10 @@ pub fn ensure_project_filmstrips<R: Runtime>(
                     }
 
                     if clip_finished {
-                        let _ = std::fs::write(job.clip_dir.join(".complete_5s"), b"ok");
+                        let _ = std::fs::write(
+                            job.clip_dir.join(".complete_5s"),
+                            format!("{:.2}", job.total_dur),
+                        );
                         if let Ok(mut active) = get_active_filmstrip_clips().lock() {
                             active.remove(&job.file_hash);
                         }
@@ -890,5 +1095,43 @@ mod tests {
         assert_eq!(compute_60s_chunk_starts(5.0), vec![0]);
         assert_eq!(compute_60s_chunk_starts(60.0), vec![0]);
         assert_eq!(compute_60s_chunk_starts(135.0), vec![0, 60, 120]);
+    }
+
+    #[test]
+    fn test_cache_completeness_self_heals_legacy_and_partial_sentinels() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("idts_thumb_test_{}", uniq));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dummy_frames = vec![FilmstripFrameEntry {
+            timestamp_sec: 0.0,
+            image_path: dir.join("f_000000.jpg").to_string_lossy().to_string(),
+        }];
+        std::fs::write(dir.join("f_000000.jpg"), vec![1u8; 256]).unwrap();
+        std::fs::write(dir.join("f_000005.jpg"), vec![1u8; 256]).unwrap();
+
+        // Legacy "ok" sentinel must be treated as incomplete so missing chunks regenerate
+        std::fs::write(dir.join(".complete_5s"), b"ok").unwrap();
+        assert!(!is_5s_cache_complete(&dir, 120.0, &dummy_frames));
+
+        // Duration sentinel shorter than requested duration must also be treated as incomplete
+        std::fs::write(dir.join(".complete_5s"), b"10.00").unwrap();
+        assert!(!is_5s_cache_complete(&dir, 120.0, &dummy_frames));
+
+        // Pass 1 anchor frame at 60s without +5s frame does not mark chunk 60 complete
+        std::fs::write(dir.join("f_000060.jpg"), vec![1u8; 256]).unwrap();
+        assert!(!is_chunk_5s_complete(&dir, 60, 120.0));
+        std::fs::write(dir.join(".complete_5s"), b"120.00").unwrap();
+        assert!(!is_5s_cache_complete(&dir, 120.0, &dummy_frames));
+
+        // Once chunk 60 has +5s frame too, cache is complete
+        std::fs::write(dir.join("f_000065.jpg"), vec![1u8; 256]).unwrap();
+        assert!(is_chunk_5s_complete(&dir, 60, 120.0));
+        assert!(is_5s_cache_complete(&dir, 120.0, &dummy_frames));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

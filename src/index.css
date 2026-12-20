@@ -68,9 +68,11 @@ body {
   background: #090C12;
 }
 
-/* Studio custom slider styling */
-input[type="range"] {
-  accent-color: #0284C7;
+/* Studio custom slider styling (layered so Tailwind accent-* utilities override cleanly) */
+@layer base {
+  input[type="range"] {
+    accent-color: #0284C7;
+  }
 }
 
 /* Timeline grid pattern */

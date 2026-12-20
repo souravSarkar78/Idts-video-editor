@@ -1168,7 +1168,7 @@ export const MediaPool: React.FC = () => {
                                   e.stopPropagation();
                                   cancelClipProxy(asset.filePath);
                                 }}
-                                className="ml-0.5 p-0.5 rounded hover:bg-black/20 text-[#0D0E11] cursor-pointer"
+                                className="ml-0.5 p-0.5 rounded hover:bg-black/20 text-[#0D0E11] cursor-pointer pointer-events-auto"
                                 title="Cancel proxy generation"
                               >
                                 <X size={9} />

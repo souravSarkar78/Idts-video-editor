@@ -691,6 +691,22 @@ fn push_cuda_prescale_and_download(
     }
 }
 
+/// Runs GPU FPS drop, P010->NV12 conversion, and CUDA grading before `hwdownload` when full-res spatial CPU filters are needed.
+fn push_cuda_fps_grade_and_download(
+    v_filters: &mut Vec<String>,
+    fps: f64,
+    clip_rot: i32,
+    cuda_grading_filters: &[String],
+) {
+    v_filters.push(format!("fps=fps={:.2}", fps));
+    // Convert any 10-bit P010 CUDA frames to NV12 on GPU so hwdownload never fails and PCIe bandwidth stays halved
+    v_filters.push("scale_cuda=format=nv12".to_string());
+    v_filters.extend(cuda_grading_filters.iter().cloned());
+    v_filters.push("hwdownload".to_string());
+    v_filters.push("format=nv12".to_string());
+    push_rotation_filter(v_filters, clip_rot);
+}
+
 fn collect_clip_cuda_grading_filters(clip: &ExportClipItem) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(ref prof) = clip.color_grading {
@@ -950,7 +966,7 @@ pub fn execute_export<R: Runtime>(
 
     let mut last_error = String::new();
 
-    for (codec, gpu_mode) in encoders_to_try {
+    for (idx, &(codec, gpu_mode)) in encoders_to_try.iter().enumerate() {
         match run_ffmpeg_export_process(
             app,
             &ffmpeg_bin,
@@ -978,6 +994,14 @@ pub fn execute_export<R: Runtime>(
                 return Ok(());
             }
             Err((is_retryable, err)) => {
+                if is_retryable {
+                    if let Some(&(next_codec, next_mode)) = encoders_to_try.get(idx + 1) {
+                        eprintln!(
+                            "[Export WARN] Falling back from ({}, {:?}) -> ({}, {:?}): {}",
+                            codec, gpu_mode, next_codec, next_mode, err
+                        );
+                    }
+                }
                 last_error = err;
                 if !is_retryable {
                     break;
@@ -1059,12 +1083,6 @@ fn run_ffmpeg_export_process<R: Runtime>(
     let any_cpu_filters = video_clips
         .iter()
         .any(|c| clip_has_cpu_filters(c, transitions, use_cuda_pipeline));
-    let all_match_aspect = video_clips
-        .iter()
-        .all(|c| {
-            let rot = *clip_rotations.get(&c.input_index).unwrap_or(&0);
-            clip_matches_output_aspect(c, width, height, rot)
-        });
     let has_seq_gaps = if let Some(ref order) = seq_order {
         let mut cursor = 0.0f64;
         let mut gap_found = false;
@@ -1082,7 +1100,7 @@ fn run_ffmpeg_export_process<R: Runtime>(
     };
 
     // Pure Zero-Copy CUDA concat: stays 100% in NVDEC -> scale_cuda / overlay_cuda -> NVENC VRAM surfaces
-    // Supports exact aspect, FitLetterbox (via overlay_cuda), Stretch, and sequential gaps.
+    // Supports exact aspect, FitLetterbox & FillCrop (via scale_cuda + overlay_cuda), Stretch, and sequential gaps.
     let use_full_cuda_concat = use_cuda_pipeline
         && !video_clips.is_empty()
         && seq_order.is_some()
@@ -1090,8 +1108,7 @@ fn run_ffmpeg_export_process<R: Runtime>(
         && !any_rotated
         && !has_adj_filters
         && !has_master_filters
-        && !has_global_lut
-        && (all_match_aspect || scaling_mode != ScalingMode::FillCrop);
+        && !has_global_lut;
 
     // Fast sequential Hybrid concat when clips don't overlap and have no alpha/overlay transitions
     let can_use_seq_concat = seq_order.is_some()
@@ -1122,32 +1139,32 @@ fn run_ffmpeg_export_process<R: Runtime>(
         }
         if use_nvdec_decode && clip.is_video {
             let clip_rot = *clip_rotations.get(&clip.input_index).unwrap_or(&0);
+            if use_cuda_pipeline && clip_rot != 0 {
+                // Preserve CUDA decode + GPU prescale BEFORE lightweight rotation on downscaled frames,
+                // and clear input displaymatrix so the muxer never re-applies rotation to already-upright pixels.
+                args.push("-noautorotate".to_string());
+                args.push("-display_rotation:v:0".to_string());
+                args.push("0".to_string());
+            }
+            // Cap NVDEC threads & extra surfaces to stay within hardware's 32-surface limit (matches proxy pipeline)
+            args.extend([
+                "-hwaccel".to_string(),
+                "cuda".to_string(),
+            ]);
             if use_cuda_pipeline {
-                if clip_rot != 0 {
-                    // Preserve CUDA decode + GPU prescale BEFORE lightweight rotation on downscaled frames
-                    args.push("-noautorotate".to_string());
-                }
                 args.extend([
-                    "-hwaccel".to_string(),
-                    "cuda".to_string(),
                     "-hwaccel_output_format".to_string(),
                     "cuda".to_string(),
-                    "-hwaccel_device".to_string(),
-                    "gpu".to_string(),
-                    "-extra_hw_frames".to_string(),
-                    "16".to_string(),
-                ]);
-            } else {
-                // Keep NVDEC decode on GPU while allowing FFmpeg autorotate to bake rotation into frames
-                args.extend([
-                    "-hwaccel".to_string(),
-                    "cuda".to_string(),
-                    "-hwaccel_device".to_string(),
-                    "gpu".to_string(),
-                    "-extra_hw_frames".to_string(),
-                    "16".to_string(),
                 ]);
             }
+            args.extend([
+                "-hwaccel_device".to_string(),
+                "gpu".to_string(),
+                "-extra_hw_frames".to_string(),
+                "4".to_string(),
+                "-threads".to_string(),
+                "2".to_string(),
+            ]);
         }
         if clip.in_point_sec > 0.0 {
             args.push("-ss".to_string());
@@ -1192,12 +1209,19 @@ fn run_ffmpeg_export_process<R: Runtime>(
                 format!(",{}", cuda_grading.join(","))
             };
 
-            if !matches_aspect && scaling_mode == ScalingMode::FitLetterbox {
+            if !matches_aspect
+                && (scaling_mode == ScalingMode::FitLetterbox || scaling_mode == ScalingMode::FillCrop)
+            {
                 let fg_label = format!("v_cuda_fg_{}", seg_idx);
                 let bg_label = format!("v_cuda_bg_{}", seg_idx);
+                let aspect_mode = if scaling_mode == ScalingMode::FillCrop {
+                    "increase"
+                } else {
+                    "decrease"
+                };
                 filter_chains.push(format!(
-                    "[{}:v]fps=fps={:.2},scale_cuda=w={}:h={}:interp_algo=bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:format=nv12{}[{}]",
-                    clip.input_index, fps, width, height, post_scale_grading, fg_label
+                    "[{}:v]fps=fps={:.2},scale_cuda=w={}:h={}:interp_algo=bilinear:force_original_aspect_ratio={}:force_divisible_by=2:format=nv12{}[{}]",
+                    clip.input_index, fps, width, height, aspect_mode, post_scale_grading, fg_label
                 ));
                 filter_chains.push(format!(
                     "color=c=black:s=64x64:r={:.2}:d={:.3},format=nv12,hwupload_cuda,scale_cuda=w={}:h={}:passthrough=0:format=nv12,setsar=1[{}]",
@@ -1298,11 +1322,7 @@ fn run_ffmpeg_export_process<R: Runtime>(
                 v_filters.push("setpts=PTS-STARTPTS".to_string());
             } else {
                 if clip_cuda_surface {
-                    v_filters.push(format!("fps=fps={:.2}", fps));
-                    v_filters.extend(cuda_grading);
-                    v_filters.push("hwdownload".to_string());
-                    v_filters.push("format=nv12".to_string());
-                    push_rotation_filter(&mut v_filters, clip_rot);
+                    push_cuda_fps_grade_and_download(&mut v_filters, fps, clip_rot, &cuda_grading);
                 }
                 v_filters.extend(build_speed_video_filters(clip.speed_profile.as_ref()));
                 v_filters.extend(lens_v);
@@ -1439,11 +1459,7 @@ fn run_ffmpeg_export_process<R: Runtime>(
                 v_filters.push("setsar=1".to_string());
             } else {
                 if clip_cuda_surface {
-                    v_filters.push(format!("fps=fps={:.2}", fps));
-                    v_filters.extend(cuda_grading);
-                    v_filters.push("hwdownload".to_string());
-                    v_filters.push("format=nv12".to_string());
-                    push_rotation_filter(&mut v_filters, clip_rot);
+                    push_cuda_fps_grade_and_download(&mut v_filters, fps, clip_rot, &cuda_grading);
                 }
                 v_filters.extend(build_speed_video_filters(clip.speed_profile.as_ref()));
                 v_filters.extend(lens_v);
@@ -1735,26 +1751,20 @@ fn run_ffmpeg_export_process<R: Runtime>(
     // Encoder parameters
     match codec {
         "h264_nvenc" => {
-            if uses_cuda_surface_out {
-                // Zero-copy CUDA surface output directly from GPU VRAM into NVENC (no CPU pix_fmt conversion)
+            args.extend([
+                "-r".to_string(), format!("{:.2}", fps),
+                "-fps_mode".to_string(), "cfr".to_string(),
+                "-c:v".to_string(), "h264_nvenc".to_string(),
+                "-gpu".to_string(), "0".to_string(),
+                "-preset".to_string(), "p1".to_string(),
+                "-rc".to_string(), "vbr".to_string(),
+                "-cq".to_string(), "23".to_string(),
+                "-b:v".to_string(), "0".to_string(),
+            ]);
+
+            if !uses_cuda_surface_out {
+                // Only needed when frames are uploaded from CPU/RAM instead of zero-copy VRAM
                 args.extend([
-                    "-r".to_string(), format!("{:.2}", fps),
-                    "-fps_mode".to_string(), "cfr".to_string(),
-                    "-c:v".to_string(), "h264_nvenc".to_string(),
-                    "-gpu".to_string(), "0".to_string(),
-                    "-preset".to_string(), "p1".to_string(),
-                    "-rc".to_string(), "vbr".to_string(),
-                    "-cq".to_string(), "23".to_string(),
-                    "-b:v".to_string(), "0".to_string(),
-                ]);
-            } else {
-                args.extend([
-                    "-c:v".to_string(), "h264_nvenc".to_string(),
-                    "-gpu".to_string(), "0".to_string(),
-                    "-preset".to_string(), "p1".to_string(),
-                    "-rc".to_string(), "vbr".to_string(),
-                    "-cq".to_string(), "23".to_string(),
-                    "-b:v".to_string(), "0".to_string(),
                     "-pix_fmt".to_string(), "nv12".to_string(),
                 ]);
             }
