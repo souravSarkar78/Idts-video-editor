@@ -17,7 +17,7 @@ use crate::engine::filtergraph::{
     build_color_grading_profile_cpu_filters, build_color_grading_profile_filters,
     build_lens_effects_filter_chain, build_motion_transform_filters, build_speed_audio_filters,
     build_speed_video_filters, build_stabilization_filter_chain, escape_ffmpeg_filter_path,
-    FilterGraph, VideoEncoder,
+    exact_orthogonal_cw_rotation, FilterGraph, VideoEncoder,
 };
 use crate::models::ipc::{
     normalize_even_dimension, AudioProcessingSettings, ColorCorrection, ColorGradingProfile,
@@ -517,12 +517,36 @@ struct ExportClipItem {
 enum GpuPipelineMode {
     CudaAccelerated,
     NvdecHybrid,
+    QsvAccelerated,
     Standard,
 }
 
-fn has_active_motion_or_keyframes(clip: &ExportClipItem) -> bool {
+/// Returns `Some(0 | 180)` when the clip has no rotation keyframes and its Inspector rotation is
+/// within 0.05° of 0° or ±180° (which preserves frame dimensions and can use fast `hflip,vflip`
+/// inside sequential concat instead of CPU `rotate` + `overlay`).
+fn inspector_180_rotation_cw(clip: &ExportClipItem) -> Option<i32> {
+    let has_rot_kf = clip
+        .keyframe_tracks
+        .as_ref()
+        .map_or(false, |ts| ts.iter().any(|t| t.property == "rotation" && t.keyframes.len() > 1));
+    if has_rot_kf {
+        return None;
+    }
+    match clip.rotation {
+        None => Some(0),
+        Some(deg) => match exact_orthogonal_cw_rotation(deg) {
+            Some(0) => Some(0),
+            Some(180) => Some(180),
+            _ => None,
+        },
+    }
+}
+
+/// Returns true if the clip has spatial motion/keyframes that cannot be handled by sequential concat
+/// (i.e. anything other than an optional static 180° Inspector flip).
+fn has_non_180_motion_or_keyframes(clip: &ExportClipItem) -> bool {
     clip.scale.map_or(false, |v| (v - 1.0).abs() > 0.01)
-        || clip.rotation.map_or(false, |v| v.abs() > 0.05)
+        || inspector_180_rotation_cw(clip).is_none()
         || clip.opacity.map_or(false, |v| v < 0.999)
         || clip.position_x.map_or(false, |v| v.abs() > 0.5)
         || clip.position_y.map_or(false, |v| v.abs() > 0.5)
@@ -530,6 +554,17 @@ fn has_active_motion_or_keyframes(clip: &ExportClipItem) -> bool {
             .keyframe_tracks
             .as_ref()
             .map_or(false, |ts| ts.iter().any(|t| t.keyframes.len() > 1))
+}
+
+/// Converts normalized ffprobe metadata rotation (`0, 90, 180, 270`) into the clockwise pixel
+/// rotation needed to make raw decoded frames upright.
+fn metadata_rot_to_cw(clip_rot: i32) -> i32 {
+    match clip_rot {
+        90 => 270,
+        180 => 180,
+        270 => 90,
+        _ => 0,
+    }
 }
 
 fn resolved_video_fades(clip: &ExportClipItem) -> (f64, f64) {
@@ -581,7 +616,7 @@ fn clip_has_cpu_filters(clip: &ExportClipItem, transitions: &[Transition], cuda_
     {
         return true;
     }
-    has_active_motion_or_keyframes(clip)
+    has_non_180_motion_or_keyframes(clip)
 }
 
 fn clip_matches_output_aspect(clip: &ExportClipItem, width: u32, height: u32, clip_rot: i32) -> bool {
@@ -609,13 +644,12 @@ fn clip_effective_dims(clip: &ExportClipItem, clip_rot: i32) -> (Option<u32>, Op
     }
 }
 
-fn push_rotation_filter(v_filters: &mut Vec<String>, clip_rot: i32) {
-    if clip_rot == 90 {
-        v_filters.push("transpose=2".to_string());
-    } else if clip_rot == 270 {
-        v_filters.push("transpose=1".to_string());
-    } else if clip_rot == 180 {
-        v_filters.push("hflip,vflip".to_string());
+fn push_cw_rotation_filter(v_filters: &mut Vec<String>, cw_deg: i32) {
+    match cw_deg {
+        90 => v_filters.push("transpose=1".to_string()),
+        180 => v_filters.push("hflip,vflip".to_string()),
+        270 => v_filters.push("transpose=2".to_string()),
+        _ => {}
     }
 }
 
@@ -627,7 +661,8 @@ fn push_cuda_prescale_and_download(
     matches_aspect: bool,
     exact_same_dims: bool,
     fps_opt: Option<f64>,
-    clip_rot: i32,
+    meta_rot: i32,
+    cw_rot: i32,
     cuda_grading_filters: &[String],
 ) {
     if let Some(fps_val) = fps_opt {
@@ -635,7 +670,7 @@ fn push_cuda_prescale_and_download(
         v_filters.push(format!("fps=fps={:.2}", fps_val));
     }
 
-    let is_swapped_rot = clip_rot == 90 || clip_rot == 270;
+    let is_swapped_rot = meta_rot == 90 || meta_rot == 270;
     let (pre_w, pre_h) = if is_swapped_rot {
         (height, width)
     } else {
@@ -676,7 +711,7 @@ fn push_cuda_prescale_and_download(
 
     v_filters.push("hwdownload".to_string());
     v_filters.push("format=nv12".to_string());
-    push_rotation_filter(v_filters, clip_rot);
+    push_cw_rotation_filter(v_filters, cw_rot);
 
     if !matches_aspect {
         match scaling_mode {
@@ -695,7 +730,7 @@ fn push_cuda_prescale_and_download(
 fn push_cuda_fps_grade_and_download(
     v_filters: &mut Vec<String>,
     fps: f64,
-    clip_rot: i32,
+    cw_rot: i32,
     cuda_grading_filters: &[String],
 ) {
     v_filters.push(format!("fps=fps={:.2}", fps));
@@ -704,7 +739,7 @@ fn push_cuda_fps_grade_and_download(
     v_filters.extend(cuda_grading_filters.iter().cloned());
     v_filters.push("hwdownload".to_string());
     v_filters.push("format=nv12".to_string());
-    push_rotation_filter(v_filters, clip_rot);
+    push_cw_rotation_filter(v_filters, cw_rot);
 }
 
 fn collect_clip_cuda_grading_filters(clip: &ExportClipItem) -> Vec<String> {
@@ -952,6 +987,7 @@ pub fn execute_export<R: Runtime>(
         ]
     } else if ipc_config.codec.to_lowercase().contains("qsv") {
         vec![
+            ("h264_qsv", GpuPipelineMode::QsvAccelerated),
             ("h264_qsv", GpuPipelineMode::Standard),
             ("libx264", GpuPipelineMode::Standard),
         ]
@@ -1035,6 +1071,7 @@ fn run_ffmpeg_export_process<R: Runtime>(
     let use_nvdec_decode =
         (gpu_mode == GpuPipelineMode::CudaAccelerated || gpu_mode == GpuPipelineMode::NvdecHybrid)
             && codec == "h264_nvenc";
+    let use_qsv_pipeline = gpu_mode == GpuPipelineMode::QsvAccelerated && codec == "h264_qsv";
     let video_clips: Vec<&ExportClipItem> = active_clips
         .iter()
         .filter(|c| c.is_video && !c.is_adjustment_layer)
@@ -1076,13 +1113,22 @@ fn run_ffmpeg_export_process<R: Runtime>(
         clip_rotations.insert(clip.input_index, rot);
     }
 
+    let effective_cw_for = |clip: &ExportClipItem| -> i32 {
+        let meta_rot = *clip_rotations.get(&clip.input_index).unwrap_or(&0);
+        let insp_180 = inspector_180_rotation_cw(clip).unwrap_or(0);
+        (metadata_rot_to_cw(meta_rot) + insp_180) % 360
+    };
+
     let any_rotated = video_clips
         .iter()
-        .any(|c| *clip_rotations.get(&c.input_index).unwrap_or(&0) != 0);
+        .any(|c| effective_cw_for(c) != 0);
     let seq_order = sorted_non_overlapping_video_indices(&video_clips);
     let any_cpu_filters = video_clips
         .iter()
         .any(|c| clip_has_cpu_filters(c, transitions, use_cuda_pipeline));
+    let any_qsv_cpu_filters = video_clips
+        .iter()
+        .any(|c| clip_has_cpu_filters(c, transitions, false));
     let has_seq_gaps = if let Some(ref order) = seq_order {
         let mut cursor = 0.0f64;
         let mut gap_found = false;
@@ -1099,6 +1145,30 @@ fn run_ffmpeg_export_process<R: Runtime>(
         true
     };
 
+    let qsv_eligible = use_qsv_pipeline
+        && video_clips.len() == 1
+        && !has_seq_gaps
+        && !any_qsv_cpu_filters
+        && !has_adj_filters
+        && !has_master_filters
+        && !has_global_lut
+        && {
+            let clip = video_clips[0];
+            let clip_rot = *clip_rotations.get(&clip.input_index).unwrap_or(&0);
+            let matches_aspect = clip_matches_output_aspect(clip, width, height, clip_rot);
+            let (eff_sw, eff_sh) = clip_effective_dims(clip, clip_rot);
+            matches_aspect
+                || scaling_mode != ScalingMode::FitLetterbox
+                || (eff_sw.unwrap_or(0) > 0 && eff_sh.unwrap_or(0) > 0)
+        };
+
+    if use_qsv_pipeline && !qsv_eligible {
+        return Err((
+            true,
+            "QSV full-GPU VPP path requires a single gapless clip without CPU filters; falling back to standard QSV".to_string(),
+        ));
+    }
+
     // Pure Zero-Copy CUDA concat: stays 100% in NVDEC -> scale_cuda / overlay_cuda -> NVENC VRAM surfaces
     // Supports exact aspect, FitLetterbox & FillCrop (via scale_cuda + overlay_cuda), Stretch, and sequential gaps.
     let use_full_cuda_concat = use_cuda_pipeline
@@ -1111,12 +1181,22 @@ fn run_ffmpeg_export_process<R: Runtime>(
         && !has_global_lut;
 
     // Fast sequential Hybrid concat when clips don't overlap and have no alpha/overlay transitions
+    // (static 180° Inspector rotations stay in this fast sequential path instead of CPU rotate+overlay)
     let can_use_seq_concat = seq_order.is_some()
         && !video_clips.is_empty()
         && transitions.is_empty()
-        && video_clips.iter().all(|c| !has_active_motion_or_keyframes(c));
+        && video_clips.iter().all(|c| !has_non_180_motion_or_keyframes(c));
 
-    if (use_cuda_pipeline || use_nvdec_decode) && !video_clips.is_empty() {
+    if qsv_eligible {
+        args.extend([
+            "-init_hw_device".to_string(),
+            "qsv=hw".to_string(),
+            "-filter_hw_device".to_string(),
+            "hw".to_string(),
+            "-filter_complex_threads".to_string(),
+            "0".to_string(),
+        ]);
+    } else if (use_cuda_pipeline || use_nvdec_decode) && !video_clips.is_empty() {
         args.extend([
             "-init_hw_device".to_string(),
             "cuda=gpu:0".to_string(),
@@ -1132,12 +1212,29 @@ fn run_ffmpeg_export_process<R: Runtime>(
         ]);
     }
 
-    // Inputs with trim and per-input CUDA hardware decode (+ autorotate-safe handling for rotated streams)
+    // Inputs with trim and per-input hardware decode (+ autorotate-safe handling for rotated streams)
     for clip in active_clips {
         if clip.is_adjustment_layer || clip.path.is_empty() || clip.path == "adjustment_layer" {
             continue;
         }
-        if use_nvdec_decode && clip.is_video {
+        if qsv_eligible && clip.is_video {
+            let clip_rot = *clip_rotations.get(&clip.input_index).unwrap_or(&0);
+            if clip_rot != 0 {
+                args.push("-noautorotate".to_string());
+                args.push("-display_rotation:v:0".to_string());
+                args.push("0".to_string());
+            }
+            args.extend([
+                "-hwaccel".to_string(),
+                "qsv".to_string(),
+                "-hwaccel_output_format".to_string(),
+                "qsv".to_string(),
+                "-hwaccel_device".to_string(),
+                "hw".to_string(),
+                "-extra_hw_frames".to_string(),
+                "8".to_string(),
+            ]);
+        } else if use_nvdec_decode && clip.is_video {
             let clip_rot = *clip_rotations.get(&clip.input_index).unwrap_or(&0);
             if use_cuda_pipeline && clip_rot != 0 {
                 // Preserve CUDA decode + GPU prescale BEFORE lightweight rotation on downscaled frames,
@@ -1181,7 +1278,66 @@ fn run_ffmpeg_export_process<R: Runtime>(
     // 1. Video Filtergraph
     let mut last_v: String;
 
-    if use_full_cuda_concat {
+    if qsv_eligible {
+        let clip = video_clips[0];
+        let clip_rot = *clip_rotations.get(&clip.input_index).unwrap_or(&0);
+        let eff_cw = effective_cw_for(clip);
+        let matches_aspect = clip_matches_output_aspect(clip, width, height, clip_rot);
+        let (eff_sw, eff_sh) = clip_effective_dims(clip, clip_rot);
+        let transpose_opt = match eff_cw {
+            90 => Some("clock"),
+            180 => Some("reversal"),
+            270 => Some("cclock"),
+            _ => None,
+        };
+        let needs_pre_transpose = matches!(transpose_opt, Some("clock" | "cclock"));
+        let inline_transpose = if !needs_pre_transpose {
+            transpose_opt.map(|t| format!(":transpose={}", t)).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let pre_rot_filter = if needs_pre_transpose {
+            format!("vpp_qsv=transpose={}:format=nv12,", transpose_opt.unwrap())
+        } else {
+            String::new()
+        };
+
+        last_v = "v_qsv_out".to_string();
+        if !matches_aspect && scaling_mode == ScalingMode::FitLetterbox {
+            let sw = eff_sw.unwrap_or(width).max(2) as f64;
+            let sh = eff_sh.unwrap_or(height).max(2) as f64;
+            let (fit_w, fit_h) = if (sw / sh) > (width as f64 / height as f64) {
+                let h_fit = normalize_even_dimension(((width as f64 * sh / sw).round() as u32).max(2), 2).min(height);
+                (width, h_fit)
+            } else {
+                let w_fit = normalize_even_dimension(((height as f64 * sw / sh).round() as u32).max(2), 2).min(width);
+                (w_fit, height)
+            };
+            filter_chains.push(format!(
+                "[{}:v]fps=fps={:.2},{}vpp_qsv=w={}:h={}{}:format=nv12[v_qsv_fg]",
+                clip.input_index, fps, pre_rot_filter, fit_w, fit_h, inline_transpose
+            ));
+            filter_chains.push(format!(
+                "color=c=black:s=64x64:r={:.2}:d={:.3},format=nv12,hwupload=extra_hw_frames=16,vpp_qsv=w={}:h={}:format=nv12,setsar=1[v_qsv_bg]",
+                fps, clip.duration_sec, width, height
+            ));
+            filter_chains.push(format!(
+                "[v_qsv_bg][v_qsv_fg]overlay_qsv=x=(W-w)/2:y=(H-h)/2:shortest=1,vpp_qsv=w={}:h={}:format=nv12,setsar=1,setpts=PTS-STARTPTS[{}]",
+                width, height, last_v
+            ));
+        } else if !matches_aspect && scaling_mode == ScalingMode::FillCrop {
+            filter_chains.push(format!(
+                "[{}:v]fps=fps={:.2},{}vpp_qsv=w={}:h={}:cw='if(gt(iw/ih,{w}/{h}),ih*{w}/{h},iw)':ch='if(gt(iw/ih,{w}/{h}),ih,iw*{h}/{w})':cx='(iw-ow)/2':cy='(ih-oh)/2'{}:format=nv12,setsar=1,setpts=PTS-STARTPTS[{}]",
+                clip.input_index, fps, pre_rot_filter, width, height, inline_transpose, last_v,
+                w = width, h = height
+            ));
+        } else {
+            filter_chains.push(format!(
+                "[{}:v]fps=fps={:.2},{}vpp_qsv=w={}:h={}{}:format=nv12,setsar=1,setpts=PTS-STARTPTS[{}]",
+                clip.input_index, fps, pre_rot_filter, width, height, inline_transpose, last_v
+            ));
+        }
+    } else if use_full_cuda_concat {
         let _ = has_seq_gaps;
         let order = seq_order.as_ref().unwrap();
         let mut concat_labels: Vec<String> = Vec::new();
@@ -1291,6 +1447,8 @@ fn run_ffmpeg_export_process<R: Runtime>(
             let stab_v = build_stabilization_filter_chain(clip.stabilization.as_ref());
             let has_fullres_spatial = !lens_v.is_empty() || !stab_v.is_empty();
             let clip_rot = *clip_rotations.get(&clip.input_index).unwrap_or(&0);
+            let insp_180 = inspector_180_rotation_cw(clip).unwrap_or(0);
+            let effective_cw = effective_cw_for(clip);
             let clip_cuda_surface = use_cuda_pipeline;
             let matches_aspect = clip_matches_output_aspect(clip, width, height, clip_rot);
             let (eff_sw, eff_sh) = clip_effective_dims(clip, clip_rot);
@@ -1315,6 +1473,7 @@ fn run_ffmpeg_export_process<R: Runtime>(
                     exact_same_dims,
                     Some(fps),
                     clip_rot,
+                    effective_cw,
                     &cuda_grading,
                 );
                 v_filters.extend(build_speed_video_filters(clip.speed_profile.as_ref()));
@@ -1322,7 +1481,7 @@ fn run_ffmpeg_export_process<R: Runtime>(
                 v_filters.push("setpts=PTS-STARTPTS".to_string());
             } else {
                 if clip_cuda_surface {
-                    push_cuda_fps_grade_and_download(&mut v_filters, fps, clip_rot, &cuda_grading);
+                    push_cuda_fps_grade_and_download(&mut v_filters, fps, effective_cw, &cuda_grading);
                 }
                 v_filters.extend(build_speed_video_filters(clip.speed_profile.as_ref()));
                 v_filters.extend(lens_v);
@@ -1336,6 +1495,7 @@ fn run_ffmpeg_export_process<R: Runtime>(
                     has_fullres_spatial,
                 ));
                 if !clip_cuda_surface {
+                    push_cw_rotation_filter(&mut v_filters, insp_180);
                     v_filters.push("format=nv12".to_string());
                     v_filters.push(format!("fps=fps={:.2}", fps));
                 }
@@ -1443,6 +1603,7 @@ fn run_ffmpeg_export_process<R: Runtime>(
             let cuda_clarity_applied = !cuda_grading.is_empty();
 
             let has_fullres_spatial = !lens_v.is_empty() || !stab_v.is_empty();
+            let meta_cw = metadata_rot_to_cw(clip_rot);
             if can_cuda_prescale {
                 push_cuda_prescale_and_download(
                     &mut v_filters,
@@ -1453,13 +1614,14 @@ fn run_ffmpeg_export_process<R: Runtime>(
                     exact_same_dims,
                     Some(fps),
                     clip_rot,
+                    meta_cw,
                     &cuda_grading,
                 );
                 v_filters.extend(build_speed_video_filters(clip.speed_profile.as_ref()));
                 v_filters.push("setsar=1".to_string());
             } else {
                 if clip_cuda_surface {
-                    push_cuda_fps_grade_and_download(&mut v_filters, fps, clip_rot, &cuda_grading);
+                    push_cuda_fps_grade_and_download(&mut v_filters, fps, meta_cw, &cuda_grading);
                 }
                 v_filters.extend(build_speed_video_filters(clip.speed_profile.as_ref()));
                 v_filters.extend(lens_v);
@@ -1771,11 +1933,17 @@ fn run_ffmpeg_export_process<R: Runtime>(
         }
         "h264_qsv" => {
             args.extend([
+                "-r".to_string(), format!("{:.2}", fps),
+                "-fps_mode".to_string(), "cfr".to_string(),
                 "-c:v".to_string(), "h264_qsv".to_string(),
                 "-preset".to_string(), "medium".to_string(),
                 "-global_quality".to_string(), "23".to_string(),
-                "-pix_fmt".to_string(), "nv12".to_string(),
             ]);
+            if !qsv_eligible {
+                args.extend([
+                    "-pix_fmt".to_string(), "nv12".to_string(),
+                ]);
+            }
         }
         "h264_amf" => {
             args.extend([
@@ -1916,6 +2084,7 @@ fn run_ffmpeg_export_process<R: Runtime>(
     if !status.success() {
         let is_hw_error = gpu_mode == GpuPipelineMode::CudaAccelerated
             || gpu_mode == GpuPipelineMode::NvdecHybrid
+            || gpu_mode == GpuPipelineMode::QsvAccelerated
             || (codec != "libx264"
                 && (stderr_out.contains("Device creation failed")
                     || stderr_out.contains("Cannot load nvcuda")
@@ -2030,5 +2199,69 @@ mod tests {
         assert!(args.contains(&"aac".to_string()));
         assert!(args.contains(&"+faststart".to_string()));
         assert_eq!(args.last().unwrap(), r"C:\Exports\final_render.mp4");
+    }
+
+    fn make_test_clip(rotation: Option<f32>) -> ExportClipItem {
+        ExportClipItem {
+            id: "c1".to_string(),
+            _track_id: "t1".to_string(),
+            path: "test.mp4".to_string(),
+            start_sec: 0.0,
+            duration_sec: 5.0,
+            in_point_sec: 0.0,
+            is_video: true,
+            has_audio: false,
+            input_index: 0,
+            brightness: None,
+            contrast: None,
+            saturation: None,
+            temperature: None,
+            lut_path: None,
+            volume_db: None,
+            scale: Some(1.0),
+            position_x: Some(0.0),
+            position_y: Some(0.0),
+            rotation,
+            opacity: Some(1.0),
+            video_fade_in_seconds: None,
+            video_fade_out_seconds: None,
+            keyframe_tracks: None,
+            speed_profile: None,
+            lens_effects: None,
+            stabilization: None,
+            color_grading: None,
+            track_grading: None,
+            audio_processing: None,
+            source_width: Some(1920),
+            source_height: Some(1080),
+            has_effective_dims: true,
+            is_adjustment_layer: false,
+        }
+    }
+
+    #[test]
+    fn test_inspector_180_rotation_stays_sequential_and_combines_with_metadata() {
+        let clip_180 = make_test_clip(Some(180.0));
+        assert_eq!(inspector_180_rotation_cw(&clip_180), Some(180));
+        assert!(!has_non_180_motion_or_keyframes(&clip_180));
+
+        let clip_neg_180 = make_test_clip(Some(-180.0));
+        assert_eq!(inspector_180_rotation_cw(&clip_neg_180), Some(180));
+        assert!(!has_non_180_motion_or_keyframes(&clip_neg_180));
+
+        let clip_90 = make_test_clip(Some(90.0));
+        assert_eq!(inspector_180_rotation_cw(&clip_90), None);
+        assert!(has_non_180_motion_or_keyframes(&clip_90));
+
+        let clip_45 = make_test_clip(Some(45.0));
+        assert_eq!(inspector_180_rotation_cw(&clip_45), None);
+        assert!(has_non_180_motion_or_keyframes(&clip_45));
+
+        assert_eq!(metadata_rot_to_cw(0), 0);
+        assert_eq!(metadata_rot_to_cw(90), 270);
+        assert_eq!(metadata_rot_to_cw(180), 180);
+        assert_eq!(metadata_rot_to_cw(270), 90);
+        // 180° metadata + 180° Inspector cancel out to 0°
+        assert_eq!((metadata_rot_to_cw(180) + inspector_180_rotation_cw(&clip_180).unwrap()) % 360, 0);
     }
 }

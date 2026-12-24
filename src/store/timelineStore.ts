@@ -82,14 +82,94 @@ export function computeCameraOffsetSeconds(offset: {
   seconds?: number;
   milliseconds?: number;
 }): number {
-  const signMultiplier = offset.sign === '-' ? -1 : 1;
-  const d = Math.max(0, offset.days || 0);
-  const h = Math.max(0, offset.hours || 0);
-  const m = Math.max(0, offset.minutes || 0);
-  const s = Math.max(0, offset.seconds || 0);
-  const ms = Math.max(0, offset.milliseconds || 0);
-  const totalSec = d * 86400 + h * 3600 + m * 60 + s + ms / 1000;
-  return signMultiplier * totalSec;
+  const d = Number.isFinite(offset.days) ? (offset.days as number) : 0;
+  const h = Number.isFinite(offset.hours) ? (offset.hours as number) : 0;
+  const m = Number.isFinite(offset.minutes) ? (offset.minutes as number) : 0;
+  const s = Number.isFinite(offset.seconds) ? (offset.seconds as number) : 0;
+  const ms = Number.isFinite(offset.milliseconds) ? (offset.milliseconds as number) : 0;
+  const hasNegativeField = d < 0 || h < 0 || m < 0 || s < 0 || ms < 0;
+  const legacySign = !hasNegativeField && offset.sign === '-' ? -1 : 1;
+  const totalMs = Math.round((d * 86400 + h * 3600 + m * 60 + s) * 1000 + ms);
+  const signedMs = legacySign * totalMs;
+  return signedMs === 0 ? 0 : signedMs / 1000;
+}
+
+function applyNormalizedCameraOffsetsToTracks(
+  tracks: MediaTrack[],
+  effectiveMasterId: string | undefined,
+  getTrackOffsetSec: (track: MediaTrack) => number,
+  getTrackOffsetObj: (track: MediaTrack) => CameraTimeOffset | undefined,
+  shouldUpdateTrackMeta: (track: MediaTrack) => boolean
+): { tracks: MediaTrack[]; globalShiftSeconds: number } {
+  let minRawStart = 0;
+  let hasAnyClip = false;
+
+  tracks.forEach((track) => {
+    const offsetSec = track.id === effectiveMasterId ? 0 : getTrackOffsetSec(track);
+    track.clips.forEach((clip) => {
+      const baseStart =
+        clip.baseStartPositionSeconds !== undefined
+          ? clip.baseStartPositionSeconds
+          : (clip.startPositionSeconds ?? 0);
+      const rawStart = baseStart + offsetSec;
+      if (!hasAnyClip || rawStart < minRawStart) {
+        minRawStart = rawStart;
+        hasAnyClip = true;
+      }
+    });
+  });
+
+  const globalShiftSeconds =
+    hasAnyClip && minRawStart < 0 ? Math.round(-minRawStart * 1000) / 1000 : 0;
+
+  const updatedTracks = tracks.map((track) => {
+    const isMaster = track.id === effectiveMasterId;
+    const offsetSec = isMaster ? 0 : getTrackOffsetSec(track);
+    const updateMeta = shouldUpdateTrackMeta(track);
+
+    const updatedClips = track.clips.map((clip) => {
+      const baseStart =
+        clip.baseStartPositionSeconds !== undefined
+          ? clip.baseStartPositionSeconds
+          : (clip.startPositionSeconds ?? 0);
+      const newStartSec = Math.max(
+        0,
+        Math.round((baseStart + offsetSec + globalShiftSeconds) * 1000) / 1000
+      );
+      return {
+        ...clip,
+        baseStartPositionSeconds: baseStart,
+        cameraOffsetSeconds: offsetSec,
+        startPositionSeconds: newStartSec,
+        startTimeMs: Math.round(newStartSec * 1000),
+        ...(updateMeta && !isMaster
+          ? {
+              synced: true,
+              isSynced: true,
+              syncDeltaSeconds: newStartSec,
+            }
+          : {}),
+      };
+    });
+
+    const earliestSec =
+      updatedClips.length > 0
+        ? Math.min(...updatedClips.map((c) => c.startPositionSeconds ?? 0))
+        : 0;
+
+    return {
+      ...track,
+      timeOffsetSeconds: earliestSec,
+      cameraOffset: isMaster
+        ? undefined
+        : updateMeta
+        ? getTrackOffsetObj(track)
+        : track.cameraOffset,
+      clips: updatedClips,
+    };
+  });
+
+  return { tracks: updatedTracks, globalShiftSeconds };
 }
 
 export const DEFAULT_COLOR_GRADING_PROFILE: ColorGradingProfile = {
@@ -4470,6 +4550,8 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
             };
           }
           if (track.id === targetTrackId) {
+            const existingOffset = foundClip!.cameraOffsetSeconds ?? 0;
+            const keepOffset = sanitizedStart >= existingOffset;
             return {
               ...track,
               clips: [
@@ -4477,6 +4559,8 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
                 {
                   ...foundClip!,
                   trackId: targetTrackId,
+                  baseStartPositionSeconds: keepOffset ? sanitizedStart - existingOffset : sanitizedStart,
+                  cameraOffsetSeconds: keepOffset ? existingOffset : 0,
                   startPositionSeconds: sanitizedStart,
                   startTimeMs: Math.round(sanitizedStart * 1000),
                 },
@@ -4489,15 +4573,18 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
         // Same track movement
         return {
           ...track,
-          clips: track.clips.map((clip) =>
-            clip.id === clipId
-              ? {
-                  ...clip,
-                  startPositionSeconds: sanitizedStart,
-                  startTimeMs: Math.round(sanitizedStart * 1000),
-                }
-              : clip
-          ),
+          clips: track.clips.map((clip) => {
+            if (clip.id !== clipId) return clip;
+            const existingOffset = clip.cameraOffsetSeconds ?? 0;
+            const keepOffset = sanitizedStart >= existingOffset;
+            return {
+              ...clip,
+              baseStartPositionSeconds: keepOffset ? sanitizedStart - existingOffset : sanitizedStart,
+              cameraOffsetSeconds: keepOffset ? existingOffset : 0,
+              startPositionSeconds: sanitizedStart,
+              startTimeMs: Math.round(sanitizedStart * 1000),
+            };
+          }),
         };
       });
 
@@ -5377,6 +5464,26 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
       });
     }
 
+    // Compute minimum raw position so negative camera offsets shift all tracks forward cleanly
+    let minRawStartSec = 0;
+    let hasSyncedClip = false;
+    tracks.forEach((track) => {
+      const isMaster = track.id === effectiveMasterId;
+      const camOffsetData = !isMaster ? cameraOffsets[track.id] : undefined;
+      const camOffsetSec = camOffsetData ? camOffsetData.totalOffsetSeconds : 0;
+      track.clips.forEach((clip) => {
+        const calculatedStartSec = clipCalculatedStarts[clip.id];
+        if (calculatedStartSec !== undefined) {
+          const rawStart = calculatedStartSec + camOffsetSec;
+          if (!hasSyncedClip || rawStart < minRawStartSec) {
+            minRawStartSec = rawStart;
+            hasSyncedClip = true;
+          }
+        }
+      });
+    });
+    const globalShiftSec = hasSyncedClip && minRawStartSec < 0 ? Math.round(-minRawStartSec * 1000) / 1000 : 0;
+
     // Update tracks and clips
     const rawUpdatedTracks = tracks.map((track) => {
       const isMaster = track.id === effectiveMasterId;
@@ -5386,7 +5493,10 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
       const updatedClips = track.clips.map((clip) => {
         const calculatedStartSec = clipCalculatedStarts[clip.id];
         if (calculatedStartSec !== undefined) {
-          const finalStartSec = Math.max(0, calculatedStartSec + camOffsetSec);
+          const finalStartSec = Math.max(
+            0,
+            Math.round((calculatedStartSec + camOffsetSec + globalShiftSec) * 1000) / 1000
+          );
           return {
             ...clip,
             baseStartPositionSeconds: calculatedStartSec,
@@ -5514,7 +5624,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
                   totalSynced++;
                   return {
                     ...clip,
-                    baseStartPositionSeconds: co.offsetSeconds,
+                    baseStartPositionSeconds: co.baseOffsetSeconds ?? co.offsetSeconds,
                     cameraOffsetSeconds: camOffsetSec,
                     startTimeMs: co.offsetMs,
                     startPositionSeconds: co.offsetSeconds,
@@ -5642,7 +5752,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
     set((state) => {
       const existing = state.cameraOffsets[trackId] || {
         trackId,
-        sign: '+',
+        sign: '+' as const,
         days: 0,
         hours: 0,
         minutes: 0,
@@ -5651,8 +5761,15 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
         totalOffsetSeconds: 0,
       };
 
-      const merged = { ...existing, ...offsetUpdate };
-      merged.totalOffsetSeconds = computeCameraOffsetSeconds(merged);
+      const merged = {
+        ...existing,
+        ...offsetUpdate,
+        // Only honor sign if explicitly passed in this update; otherwise derive from signed fields
+        sign: offsetUpdate.sign,
+      };
+      const totalOffsetSeconds = computeCameraOffsetSeconds(merged);
+      merged.totalOffsetSeconds = totalOffsetSeconds;
+      merged.sign = totalOffsetSeconds < 0 ? '-' : '+';
 
       return {
         cameraOffsets: {
@@ -5667,58 +5784,23 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
     const { tracks, syncMasterTrackId, cameraOffsets } = get();
     const effectiveMasterId = syncMasterTrackId || tracks[0]?.id;
 
-    let affectedClipsCount = 0;
     const targetTracks = targetTrackId
       ? tracks.filter((t) => t.id === targetTrackId)
       : tracks.filter((t) => t.id !== effectiveMasterId);
+    const affectedClipsCount = targetTracks.reduce((sum, t) => sum + t.clips.length, 0);
 
-    const updatedTracks = tracks.map((track) => {
-      // Master anchor track clips are NOT modified by manual camera offset!
-      if (track.id === effectiveMasterId) {
-        return track;
-      }
-
-      const shouldApply = !targetTrackId || track.id === targetTrackId;
-      if (!shouldApply) {
-        return track;
-      }
-
-      const offsetData = cameraOffsets[track.id];
-      const offsetSec = offsetData ? offsetData.totalOffsetSeconds : 0;
-
-      const updatedClips = track.clips.map((clip) => {
-        affectedClipsCount++;
-        // Base start position before any manual offset was introduced
-        const baseStart =
-          clip.baseStartPositionSeconds !== undefined
-            ? clip.baseStartPositionSeconds
-            : (clip.startPositionSeconds ?? 0);
-
-        const newStartSec = Math.max(0, baseStart + offsetSec);
-        return {
-          ...clip,
-          baseStartPositionSeconds: baseStart,
-          cameraOffsetSeconds: offsetSec,
-          startPositionSeconds: newStartSec,
-          startTimeMs: Math.round(newStartSec * 1000),
-          synced: true,
-          isSynced: true,
-          syncDeltaSeconds: newStartSec,
-        };
-      });
-
-      const earliestSec =
-        updatedClips.length > 0
-          ? Math.min(...updatedClips.map((c) => c.startPositionSeconds ?? 0))
-          : 0;
-
-      return {
-        ...track,
-        timeOffsetSeconds: earliestSec,
-        cameraOffset: offsetData,
-        clips: updatedClips,
-      };
-    });
+    const { tracks: updatedTracks, globalShiftSeconds } = applyNormalizedCameraOffsetsToTracks(
+      tracks,
+      effectiveMasterId,
+      (track) => {
+        if (!targetTrackId || track.id === targetTrackId) {
+          return cameraOffsets[track.id]?.totalOffsetSeconds ?? 0;
+        }
+        return track.cameraOffset?.totalOffsetSeconds ?? track.clips[0]?.cameraOffsetSeconds ?? 0;
+      },
+      (track) => cameraOffsets[track.id],
+      (track) => !targetTrackId || track.id === targetTrackId
+    );
 
     const maxEnd = Math.max(
       ...updatedTracks
@@ -5730,8 +5812,13 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
     const targetDesc = targetTrackId
       ? `track "${tracks.find((t) => t.id === targetTrackId)?.name || targetTrackId}"`
       : `${targetTracks.length} camera track(s)`;
+    const masterName = tracks.find((t) => t.id === effectiveMasterId)?.name || 'Track 1';
+    const shiftNotice =
+      globalShiftSeconds > 0
+        ? ` (Timeline shifted +${globalShiftSeconds.toFixed(3)}s so ${masterName} starts at ${globalShiftSeconds.toFixed(3)}s)`
+        : '';
 
-    const msg = `Applied manual camera offset to ${affectedClipsCount} clip(s) across ${targetDesc} relative to master (${tracks.find((t) => t.id === effectiveMasterId)?.name || 'Track 1'})`;
+    const msg = `Applied manual camera offset to ${affectedClipsCount} clip(s) across ${targetDesc} relative to master (${masterName})${shiftNotice}`;
 
     set({
       tracks: updatedTracks,
@@ -5753,37 +5840,23 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
     set((state) => {
       const updatedCameraOffsets = { ...state.cameraOffsets };
       delete updatedCameraOffsets[trackId];
+      const effectiveMasterId = state.syncMasterTrackId || state.tracks[0]?.id;
 
-      const updatedTracks = state.tracks.map((track) => {
-        if (track.id !== trackId) return track;
-
-        const updatedClips = track.clips.map((clip) => {
-          const baseStart =
-            clip.baseStartPositionSeconds !== undefined
-              ? clip.baseStartPositionSeconds
-              : (clip.startPositionSeconds ?? 0);
-
-          return {
-            ...clip,
-            startPositionSeconds: baseStart,
-            startTimeMs: Math.round(baseStart * 1000),
-            cameraOffsetSeconds: 0,
-            syncDeltaSeconds: baseStart,
-          };
-        });
-
-        const earliestSec =
-          updatedClips.length > 0
-            ? Math.min(...updatedClips.map((c) => c.startPositionSeconds ?? 0))
-            : 0;
-
-        return {
-          ...track,
-          timeOffsetSeconds: earliestSec,
-          cameraOffset: undefined,
-          clips: updatedClips,
-        };
-      });
+      const { tracks: updatedTracks } = applyNormalizedCameraOffsetsToTracks(
+        state.tracks,
+        effectiveMasterId,
+        (track) => {
+          if (track.id === trackId) return 0;
+          return (
+            updatedCameraOffsets[track.id]?.totalOffsetSeconds ??
+            track.cameraOffset?.totalOffsetSeconds ??
+            track.clips[0]?.cameraOffsetSeconds ??
+            0
+          );
+        },
+        (track) => (track.id === trackId ? undefined : updatedCameraOffsets[track.id]),
+        (track) => track.id === trackId
+      );
 
       const msg = `Reset camera offset for ${state.tracks.find((t) => t.id === trackId)?.name || trackId}`;
       return {
@@ -5796,34 +5869,14 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
 
   resetAllCameraOffsets: () => {
     set((state) => {
-      const updatedTracks = state.tracks.map((track) => {
-        const updatedClips = track.clips.map((clip) => {
-          const baseStart =
-            clip.baseStartPositionSeconds !== undefined
-              ? clip.baseStartPositionSeconds
-              : (clip.startPositionSeconds ?? 0);
-
-          return {
-            ...clip,
-            startPositionSeconds: baseStart,
-            startTimeMs: Math.round(baseStart * 1000),
-            cameraOffsetSeconds: 0,
-            syncDeltaSeconds: baseStart,
-          };
-        });
-
-        const earliestSec =
-          updatedClips.length > 0
-            ? Math.min(...updatedClips.map((c) => c.startPositionSeconds ?? 0))
-            : 0;
-
-        return {
-          ...track,
-          timeOffsetSeconds: earliestSec,
-          cameraOffset: undefined,
-          clips: updatedClips,
-        };
-      });
+      const effectiveMasterId = state.syncMasterTrackId || state.tracks[0]?.id;
+      const { tracks: updatedTracks } = applyNormalizedCameraOffsetsToTracks(
+        state.tracks,
+        effectiveMasterId,
+        () => 0,
+        () => undefined,
+        () => true
+      );
 
       return {
         cameraOffsets: {},

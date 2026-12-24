@@ -45,10 +45,33 @@ interface TimeOffsetInputProps {
   onChange: (val: number) => void;
 }
 
+const sanitizeSignedInt = (raw: string): string => {
+  const trimmed = raw.trim();
+  if (trimmed === '') return '';
+  if (trimmed === '-') return '-';
+  // If user typed '-' while '0' was present (e.g. '0-' -> '-') or after digits ('3-' -> '-3')
+  if (trimmed.endsWith('-') && !trimmed.startsWith('-')) {
+    const digits = trimmed.slice(0, -1).replace(/[^0-9]/g, '');
+    if (digits === '' || digits === '0') return '-';
+    return '-' + digits;
+  }
+  const isNeg = trimmed.startsWith('-');
+  const digits = trimmed.replace(/[^0-9]/g, '');
+  if (!digits) return isNeg ? '-' : '';
+  return (isNeg ? '-' : '') + digits;
+};
+
+const normalizeSignedInt = (num: number, min?: number, max?: number): number => {
+  let clamped = num;
+  if (max !== undefined && clamped > max) clamped = max;
+  if (min !== undefined && clamped < min) clamped = min;
+  return clamped === 0 ? 0 : clamped;
+};
+
 const TimeOffsetInput: React.FC<TimeOffsetInputProps> = ({
   label,
   value,
-  min = 0,
+  min,
   max,
   step = 1,
   onChange,
@@ -64,20 +87,17 @@ const TimeOffsetInput: React.FC<TimeOffsetInputProps> = ({
   }, [value, isFocused]);
 
   const commitValue = (raw: string) => {
-    let num = parseInt(raw, 10);
-    if (isNaN(num)) num = min;
-    if (max !== undefined && num > max) num = max;
-    if (min !== undefined && num < min) num = min;
+    const parsed = parseInt(raw, 10);
+    const num = normalizeSignedInt(isNaN(parsed) ? 0 : parsed, min, max);
     setText(String(num));
     onChange(num);
   };
 
   const handleStep = (direction: 'up' | 'down') => {
-    const current = parseInt(text, 10) || 0;
+    const parsed = parseInt(text, 10);
+    const current = isNaN(parsed) ? 0 : parsed;
     const delta = direction === 'up' ? step : -step;
-    let next = current + delta;
-    if (max !== undefined && next > max) next = max;
-    if (min !== undefined && next < min) next = min;
+    const next = normalizeSignedInt(current + delta, min, max);
     setText(String(next));
     onChange(next);
   };
@@ -96,12 +116,15 @@ const TimeOffsetInput: React.FC<TimeOffsetInputProps> = ({
         const selEnd = input.selectionEnd ?? input.value.length;
         const oldVal = input.value;
         const newVal = oldVal.slice(0, selStart) + digit + oldVal.slice(selEnd);
-        const cleaned = newVal.replace(/[^0-9]/g, '');
-        let num = parseInt(cleaned, 10) || 0;
-        if (max !== undefined && num > max) num = max;
-        if (min !== undefined && num < min) num = min;
-        setText(String(num));
-        onChange(num);
+        const cleaned = sanitizeSignedInt(newVal);
+        const parsed = parseInt(cleaned, 10);
+        if (!isNaN(parsed)) {
+          const num = normalizeSignedInt(parsed, min, max);
+          setText(String(num));
+          onChange(num);
+        } else {
+          setText(cleaned);
+        }
         return;
       }
     }
@@ -118,6 +141,8 @@ const TimeOffsetInput: React.FC<TimeOffsetInputProps> = ({
     }
   };
 
+  const isNegative = (parseInt(text, 10) || 0) < 0 || text.startsWith('-');
+
   return (
     <div>
       <label className="block text-[10px] font-semibold text-[#8A92A6] uppercase mb-1">
@@ -126,8 +151,7 @@ const TimeOffsetInput: React.FC<TimeOffsetInputProps> = ({
       <div className="relative flex items-center">
         <input
           type="text"
-          inputMode="numeric"
-          pattern="[0-9]*"
+          inputMode="text"
           value={text}
           onFocus={(e) => {
             setIsFocused(true);
@@ -138,17 +162,23 @@ const TimeOffsetInput: React.FC<TimeOffsetInputProps> = ({
             commitValue(text);
           }}
           onChange={(e) => {
-            const raw = e.target.value.replace(/[^0-9]/g, '');
+            const raw = sanitizeSignedInt(e.target.value);
             setText(raw);
-            if (raw !== '') {
-              let num = parseInt(raw, 10);
-              if (max !== undefined && num > max) num = max;
-              if (min !== undefined && num < min) num = min;
-              onChange(num);
+            if (raw !== '' && raw !== '-') {
+              const parsed = parseInt(raw, 10);
+              if (!isNaN(parsed)) {
+                const num = normalizeSignedInt(parsed, min, max);
+                if (num !== parsed) {
+                  setText(String(num));
+                }
+                onChange(num);
+              }
             }
           }}
           onKeyDown={handleKeyDown}
-          className="w-full bg-[#14161B] border border-[#222630] rounded px-2.5 py-1.5 pr-6 text-xs font-mono text-[#F0F3F8] focus:border-[#38BDF8] focus:outline-none transition-colors"
+          className={`w-full bg-[#14161B] border border-[#222630] rounded px-2.5 py-1.5 pr-6 text-xs font-mono focus:border-[#38BDF8] focus:outline-none transition-colors ${
+            isNegative ? 'text-[#F59E0B]' : 'text-[#F0F3F8]'
+          }`}
         />
 
         {/* Dedicated Up / Down Stepper Arrows */}
@@ -290,22 +320,55 @@ export const SyncModal: React.FC = () => {
     return Object.values(cameraOffsets).filter((o) => o && o.totalOffsetSeconds !== 0).length;
   }, [cameraOffsets]);
 
+  const previewShiftInfo = useMemo(() => {
+    let minRaw = 0;
+    let hasClip = false;
+    tracks.forEach((track) => {
+      const isMaster = track.id === effectiveRefId;
+      const offsetSec = isMaster ? 0 : (cameraOffsets[track.id]?.totalOffsetSeconds ?? 0);
+      track.clips.forEach((clip) => {
+        const base = clip.baseStartPositionSeconds ?? clip.startPositionSeconds ?? 0;
+        const raw = base + offsetSec;
+        if (!hasClip || raw < minRaw) {
+          minRaw = raw;
+          hasClip = true;
+        }
+      });
+    });
+    const shiftSec = hasClip && minRaw < 0 ? Math.round(-minRaw * 1000) / 1000 : 0;
+    const masterBaseSec =
+      masterTrack && masterTrack.clips.length > 0
+        ? Math.min(
+            ...masterTrack.clips.map((c) => c.baseStartPositionSeconds ?? c.startPositionSeconds ?? 0)
+          )
+        : 0;
+    return {
+      shiftSec,
+      masterTimelineSec: Math.round((masterBaseSec + shiftSec) * 1000) / 1000,
+    };
+  }, [tracks, effectiveRefId, cameraOffsets, masterTrack]);
+
   const formatOffsetDisplay = (offset?: CameraTimeOffset) => {
     if (!offset || offset.totalOffsetSeconds === 0) return '0.000s (Anchor / In Sync)';
-    const sign = offset.sign || '+';
-    const d = offset.days || 0;
-    const h = String(offset.hours || 0).padStart(2, '0');
-    const m = String(offset.minutes || 0).padStart(2, '0');
-    const s = String(offset.seconds || 0).padStart(2, '0');
-    const ms = String(offset.milliseconds || 0).padStart(3, '0');
+    const totalMs = Math.round(offset.totalOffsetSeconds * 1000);
+    const sign = totalMs < 0 ? '-' : '+';
+    const absMs = Math.abs(totalMs);
+    const d = Math.floor(absMs / 86_400_000);
+    const remD = absMs % 86_400_000;
+    const h = String(Math.floor(remD / 3_600_000)).padStart(2, '0');
+    const remH = remD % 3_600_000;
+    const m = String(Math.floor(remH / 60_000)).padStart(2, '0');
+    const remM = remH % 60_000;
+    const s = String(Math.floor(remM / 1000)).padStart(2, '0');
+    const ms = String(remM % 1000).padStart(3, '0');
     const dStr = d > 0 ? `${d}d ` : '';
-    return `${sign} ${dStr}${h}h ${m}m ${s}s ${ms}ms (${offset.totalOffsetSeconds >= 0 ? '+' : ''}${offset.totalOffsetSeconds.toFixed(3)}s)`;
+    return `${sign} ${dStr}${h}h ${m}m ${s}s ${ms}ms (${totalMs >= 0 ? '+' : ''}${(totalMs / 1000).toFixed(3)}s)`;
   };
 
   const handleQuickAdjust = (trackId: string, deltaSec: number) => {
     const existing = cameraOffsets[trackId] || {
       trackId,
-      sign: '+',
+      sign: '+' as const,
       days: 0,
       hours: 0,
       minutes: 0,
@@ -314,26 +377,26 @@ export const SyncModal: React.FC = () => {
       totalOffsetSeconds: 0,
     };
 
-    const newTotal = (existing.totalOffsetSeconds || 0) + deltaSec;
-    const sign = newTotal < 0 ? '-' : '+';
-    const absSec = Math.abs(newTotal);
+    const newTotalMs = Math.round((existing.totalOffsetSeconds || 0) * 1000 + deltaSec * 1000);
+    const signMul = newTotalMs < 0 ? -1 : 1;
+    const absMs = Math.abs(newTotalMs);
 
-    const days = Math.floor(absSec / 86400);
-    const remD = absSec % 86400;
-    const hours = Math.floor(remD / 3600);
-    const remH = remD % 3600;
-    const minutes = Math.floor(remH / 60);
-    const remM = remH % 60;
-    const seconds = Math.floor(remM);
-    const milliseconds = Math.round((remM - seconds) * 1000);
+    const rawD = Math.floor(absMs / 86_400_000);
+    const remD = absMs % 86_400_000;
+    const rawH = Math.floor(remD / 3_600_000);
+    const remH = remD % 3_600_000;
+    const rawM = Math.floor(remH / 60_000);
+    const remM = remH % 60_000;
+    const rawS = Math.floor(remM / 1000);
+    const rawMs = remM % 1000;
 
     setCameraOffset(trackId, {
-      sign,
-      days,
-      hours,
-      minutes,
-      seconds,
-      milliseconds,
+      sign: newTotalMs < 0 ? '-' : '+',
+      days: rawD ? signMul * rawD : 0,
+      hours: rawH ? signMul * rawH : 0,
+      minutes: rawM ? signMul * rawM : 0,
+      seconds: rawS ? signMul * rawS : 0,
+      milliseconds: rawMs ? signMul * rawMs : 0,
     });
   };
 
@@ -844,7 +907,7 @@ export const SyncModal: React.FC = () => {
                     </span>
                   </div>
                   <p className="text-[11px] text-[#8A92A6] leading-relaxed">
-                    The master clip sets the timecode reference. All camera offsets below are applied to <strong className="text-white">secondary camera clips</strong> relative to this master. Track 1 / Master camera clips are never shifted.
+                    The master clip sets the timecode reference. All camera offsets below are applied to <strong className="text-white">secondary camera clips</strong> relative to this master. Negative offsets earlier than 0s shift all tracks forward together.
                   </p>
                 </div>
 
@@ -874,7 +937,7 @@ export const SyncModal: React.FC = () => {
                     <span>Secondary Camera Clock Calibration</span>
                   </span>
                   <span className="text-[10px] text-[#8A92A6]">
-                    Select sign (+ / -) from dropdown, then enter Days, Hours, Minutes, Seconds, Milliseconds
+                    Enter positive or negative numbers (e.g. -3) in Days, Hours, Minutes, Seconds, Milliseconds
                   </span>
                 </div>
 
@@ -884,9 +947,9 @@ export const SyncModal: React.FC = () => {
                   </div>
                 ) : (
                   secondaryTracks.map((track) => {
-                    const offset = cameraOffsets[track.id] || {
+                    const rawOffset = cameraOffsets[track.id] || {
                       trackId: track.id,
-                      sign: '+',
+                      sign: '+' as const,
                       days: 0,
                       hours: 0,
                       minutes: 0,
@@ -895,11 +958,48 @@ export const SyncModal: React.FC = () => {
                       totalOffsetSeconds: 0,
                     };
 
-                    const firstClip = track.clips[0];
-                    const baseSec = firstClip
-                      ? firstClip.baseStartPositionSeconds ?? firstClip.startPositionSeconds ?? 0
-                      : 0;
-                    const calibratedSec = Math.max(0, baseSec + (offset.totalOffsetSeconds || 0));
+                    // Normalize legacy sign:'-' + positive component values into signed values for display
+                    const hasNegativeField =
+                      (rawOffset.days || 0) < 0 ||
+                      (rawOffset.hours || 0) < 0 ||
+                      (rawOffset.minutes || 0) < 0 ||
+                      (rawOffset.seconds || 0) < 0 ||
+                      (rawOffset.milliseconds || 0) < 0;
+                    const legacyMul = !hasNegativeField && rawOffset.sign === '-' ? -1 : 1;
+                    const displayDays = rawOffset.days ? legacyMul * rawOffset.days : 0;
+                    const displayHours = rawOffset.hours ? legacyMul * rawOffset.hours : 0;
+                    const displayMinutes = rawOffset.minutes ? legacyMul * rawOffset.minutes : 0;
+                    const displaySeconds = rawOffset.seconds ? legacyMul * rawOffset.seconds : 0;
+                    const displayMillis = rawOffset.milliseconds ? legacyMul * rawOffset.milliseconds : 0;
+
+                    const baseSec =
+                      track.clips.length > 0
+                        ? Math.min(
+                            ...track.clips.map(
+                              (c) => c.baseStartPositionSeconds ?? c.startPositionSeconds ?? 0
+                            )
+                          )
+                        : 0;
+                    const rawCalibratedSec = baseSec + (rawOffset.totalOffsetSeconds || 0);
+                    const calibratedSec = Math.max(
+                      0,
+                      Math.round((rawCalibratedSec + previewShiftInfo.shiftSec) * 1000) / 1000
+                    );
+
+                    const updateField = (
+                      field: 'days' | 'hours' | 'minutes' | 'seconds' | 'milliseconds',
+                      val: number
+                    ) => {
+                      // Ensure legacy sign:'-' doesn't leak if user edits any field directly
+                      setCameraOffset(track.id, {
+                        days: displayDays,
+                        hours: displayHours,
+                        minutes: displayMinutes,
+                        seconds: displaySeconds,
+                        milliseconds: displayMillis,
+                        [field]: val,
+                      });
+                    };
 
                     return (
                       <div
@@ -920,83 +1020,71 @@ export const SyncModal: React.FC = () => {
                             </span>
                           </div>
 
-                          <div className="text-[11px] font-mono text-[#8A92A6] flex items-center gap-1.5">
+                          <div className="text-[11px] font-mono text-[#8A92A6] flex items-center gap-1.5 flex-wrap">
                             <span>Base: <strong className="text-[#F0F3F8]">{baseSec.toFixed(3)}s</strong></span>
                             <ArrowRight size={12} className="text-[#38BDF8]" />
                             <span>Calibrated: <strong className="text-[#10B981]">{calibratedSec.toFixed(3)}s</strong></span>
                             <span className="text-[10px] text-[#64748B]">
-                              ({offset.totalOffsetSeconds >= 0 ? '+' : ''}{offset.totalOffsetSeconds.toFixed(3)}s)
+                              ({rawOffset.totalOffsetSeconds >= 0 ? '+' : ''}{rawOffset.totalOffsetSeconds.toFixed(3)}s)
                             </span>
+                            {previewShiftInfo.shiftSec > 0 && (
+                              <span className="text-[10px] text-[#F59E0B]">
+                                (Master → {previewShiftInfo.masterTimelineSec.toFixed(3)}s)
+                              </span>
+                            )}
                           </div>
                         </div>
 
-                        {/* Controls: Dropdown for Sign + 5 Time Units Inputs */}
-                        <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 items-end">
-                          {/* Sign Dropdown */}
-                          <div className="col-span-2 sm:col-span-1">
-                            <label className="block text-[10px] font-bold text-[#8A92A6] uppercase tracking-wider mb-1">
-                              Offset Sign
-                            </label>
-                            <select
-                              value={offset.sign || '+'}
-                              onChange={(e) =>
-                                setCameraOffset(track.id, { sign: e.target.value as '+' | '-' })
-                              }
-                              className="w-full bg-[#14161B] border border-[#222630] rounded px-2.5 py-1.5 text-xs font-mono font-bold text-[#10B981] focus:border-[#10B981] focus:outline-none cursor-pointer"
-                            >
-                              <option value="+">+ Positive (Delay / Shift Later)</option>
-                              <option value="-">- Negative (Advance / Shift Earlier)</option>
-                            </select>
-                          </div>
-
+                        {/* Controls: 5 Signed Time Unit Inputs */}
+                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 items-end">
                           {/* Days */}
                           <TimeOffsetInput
                             label="Days (d)"
-                            value={offset.days ?? 0}
-                            min={0}
+                            value={displayDays}
+                            min={-999}
                             max={999}
                             step={1}
-                            onChange={(val) => setCameraOffset(track.id, { days: val })}
+                            onChange={(val) => updateField('days', val)}
                           />
 
                           {/* Hours */}
                           <TimeOffsetInput
                             label="Hours (h)"
-                            value={offset.hours ?? 0}
-                            min={0}
+                            value={displayHours}
+                            min={-23}
                             max={23}
                             step={1}
-                            onChange={(val) => setCameraOffset(track.id, { hours: val })}
+                            onChange={(val) => updateField('hours', val)}
                           />
 
                           {/* Minutes */}
                           <TimeOffsetInput
                             label="Minutes (m)"
-                            value={offset.minutes ?? 0}
-                            min={0}
+                            value={displayMinutes}
+                            min={-59}
                             max={59}
                             step={1}
-                            onChange={(val) => setCameraOffset(track.id, { minutes: val })}
+                            onChange={(val) => updateField('minutes', val)}
                           />
 
                           {/* Seconds */}
                           <TimeOffsetInput
                             label="Seconds (s)"
-                            value={offset.seconds ?? 0}
-                            min={0}
+                            value={displaySeconds}
+                            min={-59}
                             max={59}
                             step={1}
-                            onChange={(val) => setCameraOffset(track.id, { seconds: val })}
+                            onChange={(val) => updateField('seconds', val)}
                           />
 
                           {/* Milliseconds */}
                           <TimeOffsetInput
                             label="Millis (ms)"
-                            value={offset.milliseconds ?? 0}
-                            min={0}
+                            value={displayMillis}
+                            min={-999}
                             max={999}
                             step={10}
-                            onChange={(val) => setCameraOffset(track.id, { milliseconds: val })}
+                            onChange={(val) => updateField('milliseconds', val)}
                           />
                         </div>
 
@@ -1042,7 +1130,7 @@ export const SyncModal: React.FC = () => {
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-[#1E222D]">
                           <div className="font-mono text-[11px] text-[#38BDF8] bg-[#38BDF8]/10 px-2.5 py-1 rounded border border-[#38BDF8]/25 flex items-center gap-1.5">
                             <span className="text-[#8A92A6]">Total Offset:</span>
-                            <strong>{formatOffsetDisplay(offset)}</strong>
+                            <strong>{formatOffsetDisplay(rawOffset)}</strong>
                           </div>
 
                           <div className="flex items-center gap-2">
@@ -1146,7 +1234,7 @@ export const SyncModal: React.FC = () => {
                                 </span>
                                 {camOffset && camOffset.totalOffsetSeconds !== 0 && (
                                   <span className="text-[10px] font-mono text-[#38BDF8] bg-[#38BDF8]/10 px-1 rounded">
-                                    ±{camOffset.totalOffsetSeconds > 0 ? '+' : ''}{camOffset.totalOffsetSeconds.toFixed(3)}s
+                                    ({camOffset.totalOffsetSeconds > 0 ? '+' : ''}{camOffset.totalOffsetSeconds.toFixed(3)}s)
                                   </span>
                                 )}
                               </div>
@@ -1199,7 +1287,7 @@ export const SyncModal: React.FC = () => {
               <span className="text-[#10B981] font-semibold">{feedbackToast}</span>
             ) : activeMode === 'camera_offsets' ? (
               <span>
-                Master Anchor: <strong className="text-[#F0F3F8]">{masterTrack?.name || 'Track 1'}</strong> (Clips locked at 0s)
+                Master Anchor: <strong className="text-[#F0F3F8]">{masterTrack?.name || 'Track 1'}</strong> ({previewShiftInfo.masterTimelineSec.toFixed(3)}s)
               </span>
             ) : (
               <span>

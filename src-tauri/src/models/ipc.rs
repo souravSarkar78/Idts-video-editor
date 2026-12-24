@@ -1654,17 +1654,22 @@ impl Default for SyncPlacementMode {
     }
 }
 
+fn default_plus_sign() -> String {
+    "+".to_string()
+}
+
 /// Manual camera clock calibration offset relative to master anchor track
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CameraTimeOffset {
     pub track_id: String,
-    pub sign: String, // "+" or "-"
-    pub days: u32,
-    pub hours: u32,
-    pub minutes: u32,
-    pub seconds: u32,
-    pub milliseconds: u32,
+    #[serde(default = "default_plus_sign")]
+    pub sign: String, // "+" or "-" (derived from total_offset_seconds)
+    pub days: i32,
+    pub hours: i32,
+    pub minutes: i32,
+    pub seconds: i32,
+    pub milliseconds: i32,
     pub total_offset_seconds: f64,
 }
 
@@ -1717,6 +1722,10 @@ pub struct ClipSyncOffset {
     pub track_id: String,
     pub offset_ms: i64,
     pub offset_seconds: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_offset_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_offset_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
 }

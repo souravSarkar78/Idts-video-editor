@@ -646,7 +646,7 @@ export interface SyncCandidate {
 
 export interface CameraTimeOffset {
   trackId: string;
-  sign: '+' | '-';
+  sign?: '+' | '-';
   days: number;
   hours: number;
   minutes: number;
@@ -684,6 +684,8 @@ export interface ClipSyncOffset {
   trackId: string;
   offsetMs: number;
   offsetSeconds: number;
+  baseOffsetMs?: number;
+  baseOffsetSeconds?: number;
   timestamp?: string;
 }
 

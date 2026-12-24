@@ -650,9 +650,24 @@ pub fn interpolate_keyframe_property(
     default_val
 }
 
+/// Returns `Some(0 | 90 | 180 | 270)` if `deg` is within 0.05° of an orthogonal right-angle multiple
+/// (clockwise degrees), avoiding slow floating-point `rotate` + alpha conversion.
+pub fn exact_orthogonal_cw_rotation(deg: f32) -> Option<i32> {
+    if !deg.is_finite() {
+        return None;
+    }
+    let norm = deg.rem_euclid(360.0);
+    for (target, snapped) in [(0.0, 0), (90.0, 90), (180.0, 180), (270.0, 270), (360.0, 0)] {
+        if (norm - target).abs() <= 0.05 {
+            return Some(snapped);
+        }
+    }
+    None
+}
+
 /// Builds dynamic FFmpeg transform and motion filter chain:
 /// - scale
-/// - rotation (rotate)
+/// - rotation (fast orthogonal hflip/vflip/transpose or arbitrary rotate)
 /// - opacity (colorchannelmixer)
 /// Returns (v_filter_tokens, overlay_x_expr, overlay_y_expr)
 pub fn build_motion_transform_filters(
@@ -727,11 +742,19 @@ pub fn build_motion_transform_filters(
             filters.push(format!("rotate='({})*PI/180':c=none:ow='rotw(({})*PI/180)':oh='roth(({})*PI/180)'", chained, chained, chained));
         }
     } else if base_rot.abs() > 0.05 {
-        let rad = base_rot * std::f32::consts::PI / 180.0;
-        filters.push(format!(
-            "rotate={:.4}:c=none:ow=rotw({:.4}):oh=roth({:.4})",
-            rad, rad, rad
-        ));
+        match exact_orthogonal_cw_rotation(base_rot) {
+            Some(0) => {}
+            Some(90) => filters.push("transpose=1".to_string()),
+            Some(180) => filters.push("hflip,vflip".to_string()),
+            Some(270) => filters.push("transpose=2".to_string()),
+            _ => {
+                let rad = base_rot * std::f32::consts::PI / 180.0;
+                filters.push(format!(
+                    "rotate={:.4}:c=none:ow=rotw({:.4}):oh=roth({:.4})",
+                    rad, rad, rad
+                ));
+            }
+        }
     }
 
     // 3. Opacity
@@ -1860,5 +1883,28 @@ Encoders:
         assert!(cuda_filters.iter().any(|f| f.starts_with("bilateral_cuda=")));
         let cpu_rem = build_color_grading_profile_cpu_filters(&profile, true);
         assert!(!cpu_rem.iter().any(|f| f.contains("luma_amount=-")));
+    }
+
+    #[test]
+    fn test_orthogonal_rotation_uses_fast_transpose_and_flip() {
+        assert_eq!(exact_orthogonal_cw_rotation(0.0), Some(0));
+        assert_eq!(exact_orthogonal_cw_rotation(360.0), Some(0));
+        assert_eq!(exact_orthogonal_cw_rotation(180.0), Some(180));
+        assert_eq!(exact_orthogonal_cw_rotation(-180.0), Some(180));
+        assert_eq!(exact_orthogonal_cw_rotation(90.0), Some(90));
+        assert_eq!(exact_orthogonal_cw_rotation(-90.0), Some(270));
+        assert_eq!(exact_orthogonal_cw_rotation(12.5), None);
+
+        let (f180, _, _) = build_motion_transform_filters(None, None, None, Some(180.0), None, None, 1920, 1080);
+        assert_eq!(f180, vec!["hflip,vflip"]);
+
+        let (f90, _, _) = build_motion_transform_filters(None, None, None, Some(90.0), None, None, 1920, 1080);
+        assert_eq!(f90, vec!["transpose=1"]);
+
+        let (f270, _, _) = build_motion_transform_filters(None, None, None, Some(-90.0), None, None, 1920, 1080);
+        assert_eq!(f270, vec!["transpose=2"]);
+
+        let (f360, _, _) = build_motion_transform_filters(None, None, None, Some(360.0), None, None, 1920, 1080);
+        assert!(f360.is_empty());
     }
 }

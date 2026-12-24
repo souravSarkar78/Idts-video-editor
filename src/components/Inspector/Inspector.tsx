@@ -43,6 +43,187 @@ import { AudioFadeControls } from '../Audio/AudioFadeControls';
 import { getInterpolatedVolumeDb, resolveClipFadeParams } from '../../utils/audioMastering';
 import { getClipFloatAudioInfo, analyzeWaveformHeadroom } from '../../utils/audioFloatUtils';
 
+interface TransformSliderRowProps {
+  label: string;
+  icon?: React.ReactNode;
+  value: number;
+  displayMultiplier?: number;
+  decimals?: number;
+  unit: string;
+  sliderMin: number;
+  sliderMax: number;
+  sliderStep: number;
+  inputMin?: number;
+  inputMax?: number;
+  inputStep?: number;
+  defaultValue: number;
+  isKeyframed: boolean;
+  keyframeTitle: string;
+  onToggleKeyframe: () => void;
+  onChange: (newValue: number) => void;
+}
+
+const TransformSliderRow: React.FC<TransformSliderRowProps> = ({
+  label,
+  icon,
+  value,
+  displayMultiplier = 1,
+  decimals = 0,
+  unit,
+  sliderMin,
+  sliderMax,
+  sliderStep,
+  inputMin,
+  inputMax,
+  inputStep,
+  defaultValue,
+  isKeyframed,
+  keyframeTitle,
+  onToggleKeyframe,
+  onChange,
+}) => {
+  const effectiveMin = inputMin ?? sliderMin * displayMultiplier;
+  const effectiveMax = inputMax ?? sliderMax * displayMultiplier;
+  const effectiveStep = inputStep ?? sliderStep * displayMultiplier;
+
+  const formatDisplay = (rawVal: number) => {
+    const scaled = rawVal * displayMultiplier;
+    const rounded = decimals > 0 ? scaled.toFixed(decimals) : String(Math.round(scaled));
+    return rounded === '-0' || rounded === '-0.00' ? (decimals > 0 ? (0).toFixed(decimals) : '0') : rounded;
+  };
+
+  const [isFocused, setIsFocused] = useState(false);
+  const [draft, setDraft] = useState<string>(() => formatDisplay(value));
+
+  useEffect(() => {
+    if (!isFocused) {
+      setDraft(formatDisplay(value));
+    }
+  }, [value, isFocused, displayMultiplier, decimals]);
+
+  const clampDisplay = (num: number) => Math.max(effectiveMin, Math.min(effectiveMax, num));
+
+  const commitDraft = (raw: string) => {
+    const parsed = parseFloat(raw);
+    if (isNaN(parsed)) {
+      setDraft(formatDisplay(value));
+      return;
+    }
+    const clamped = clampDisplay(parsed);
+    const stored = clamped / displayMultiplier;
+    setDraft(formatDisplay(stored));
+    onChange(stored);
+  };
+
+  const isModified = Math.abs(value - defaultValue) > 1e-4;
+
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between text-[11px] gap-2">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <button
+            type="button"
+            onClick={onToggleKeyframe}
+            title={keyframeTitle}
+            className={`p-1 rounded transition-all cursor-pointer shrink-0 ${
+              isKeyframed
+                ? 'text-[#38BDF8] bg-[#38BDF8]/20 shadow-[0_0_6px_rgba(56, 189, 248,0.4)]'
+                : 'text-[#64748B] hover:text-[#38BDF8] hover:bg-[#1C202B]'
+            }`}
+          >
+            <Diamond size={10} fill={isKeyframed ? 'currentColor' : 'none'} />
+          </button>
+          <span className="text-[#8A92A6] flex items-center gap-1 truncate">
+            {icon}
+            <span>{label}</span>
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center bg-[#14161F] border border-[#262A34] focus-within:border-[#38BDF8] rounded px-1.5 h-5 w-[72px] transition-colors">
+            <input
+              type="text"
+              inputMode="decimal"
+              aria-label={`${label} value`}
+              value={draft}
+              onFocus={(e) => {
+                setIsFocused(true);
+                e.target.select();
+              }}
+              onBlur={() => {
+                setIsFocused(false);
+                commitDraft(draft);
+              }}
+              onChange={(e) => {
+                const raw = e.target.value;
+                // Allow intermediate typing states like '-', '.', '-.', or '12.'
+                if (raw !== '' && !/^-?\d*\.?\d*$/.test(raw)) return;
+                setDraft(raw);
+                if (raw === '' || raw === '-' || raw === '.' || raw === '-.' || raw.endsWith('.')) {
+                  return;
+                }
+                const parsed = parseFloat(raw);
+                if (!isNaN(parsed)) {
+                  onChange(clampDisplay(parsed) / displayMultiplier);
+                }
+              }}
+              onKeyDown={(e) => {
+                e.stopPropagation();
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitDraft(draft);
+                  e.currentTarget.blur();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setDraft(formatDisplay(value));
+                  e.currentTarget.blur();
+                } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  const parsed = parseFloat(draft);
+                  const base = isNaN(parsed) ? value * displayMultiplier : parsed;
+                  const delta = (e.key === 'ArrowUp' ? 1 : -1) * effectiveStep * (e.shiftKey ? 10 : 1);
+                  const next = clampDisplay(base + delta);
+                  const stored = next / displayMultiplier;
+                  setDraft(formatDisplay(stored));
+                  onChange(stored);
+                }
+              }}
+              className="flex-1 min-w-0 w-full bg-transparent text-right font-mono tabular-nums text-[10px] text-[#F0F3F8] focus:outline-none p-0"
+            />
+            <span className="text-[10px] font-mono text-[#64748B] ml-0.5 select-none">{unit}</span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              onChange(defaultValue);
+              setDraft(formatDisplay(defaultValue));
+            }}
+            disabled={!isModified}
+            title={`Reset ${label} to ${formatDisplay(defaultValue)}${unit}`}
+            className={`p-0.5 rounded transition-colors ${
+              isModified
+                ? 'text-[#64748B] hover:text-[#38BDF8] hover:bg-[#1C202B] cursor-pointer'
+                : 'text-[#2D3340] cursor-default'
+            }`}
+          >
+            <RotateCcw size={10} />
+          </button>
+        </div>
+      </div>
+      <input
+        type="range"
+        min={sliderMin}
+        max={sliderMax}
+        step={sliderStep}
+        value={Math.min(sliderMax, Math.max(sliderMin, value))}
+        onChange={(e) => onChange(Number(e.target.value))}
+        className="w-full h-1 bg-[#1A1E27] rounded-lg appearance-none cursor-pointer accent-[#38BDF8]"
+      />
+    </div>
+  );
+};
+
 export const Inspector: React.FC = () => {
   const {
     playhead,
@@ -1549,217 +1730,123 @@ export const Inspector: React.FC = () => {
                   </div>
 
                   {/* 1. Scale */}
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          onClick={() => handleTogglePropertyKeyframe('scale', currentTransform.scale)}
-                          title={
-                            hasPropertyKeyframe('scale')
-                              ? `Remove Scale Keyframe at ${currentRelTime.toFixed(2)}s`
-                              : `Add Scale Keyframe at ${currentRelTime.toFixed(2)}s (overrides master)`
-                          }
-                          className={`p-1 rounded transition-all cursor-pointer ${
-                            hasPropertyKeyframe('scale')
-                              ? 'text-[#38BDF8] bg-[#38BDF8]/20 shadow-[0_0_6px_rgba(56, 189, 248,0.4)]'
-                              : 'text-[#64748B] hover:text-[#38BDF8] hover:bg-[#1C202B]'
-                          }`}
-                        >
-                          <Diamond size={10} fill={hasPropertyKeyframe('scale') ? 'currentColor' : 'none'} />
-                        </button>
-                        <span className="text-[#8A92A6] flex items-center gap-1">
-                          <Maximize2 size={11} className="text-[#64748B]" />
-                          <span>Scale</span>
-                        </span>
-                      </div>
-                      <button
-                        onClick={() => updateClipTransform(selectedClip.id, { scale: 1.0 })}
-                        title="Reset scale to 1.0x"
-                        className="font-mono text-[#F0F3F8] hover:text-[#38BDF8] text-[10px] cursor-pointer"
-                      >
-                        {currentTransform.scale.toFixed(2)}x
-                      </button>
-                    </div>
-                    <input
-                      type="range"
-                      min={0.1}
-                      max={3.0}
-                      step={0.05}
-                      value={currentTransform.scale}
-                      onChange={(e) => updateClipTransform(selectedClip.id, { scale: Number(e.target.value) })}
-                      className="w-full h-1 bg-[#1A1E27] rounded-lg appearance-none cursor-pointer accent-[#38BDF8]"
-                    />
-                  </div>
+                  <TransformSliderRow
+                    label="Scale"
+                    icon={<Maximize2 size={11} className="text-[#64748B]" />}
+                    value={currentTransform.scale}
+                    decimals={2}
+                    unit="x"
+                    sliderMin={0.1}
+                    sliderMax={3.0}
+                    sliderStep={0.05}
+                    inputMin={0.01}
+                    inputMax={10.0}
+                    inputStep={0.05}
+                    defaultValue={1.0}
+                    isKeyframed={hasPropertyKeyframe('scale')}
+                    keyframeTitle={
+                      hasPropertyKeyframe('scale')
+                        ? `Remove Scale Keyframe at ${currentRelTime.toFixed(2)}s`
+                        : `Add Scale Keyframe at ${currentRelTime.toFixed(2)}s (overrides master)`
+                    }
+                    onToggleKeyframe={() => handleTogglePropertyKeyframe('scale', currentTransform.scale)}
+                    onChange={(val) => updateClipTransform(selectedClip.id, { scale: val })}
+                  />
 
                   {/* 2. Position X */}
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          onClick={() => handleTogglePropertyKeyframe('position_x', currentTransform.positionX)}
-                          title={
-                            hasPropertyKeyframe('position_x')
-                              ? `Remove Position X Keyframe at ${currentRelTime.toFixed(2)}s`
-                              : `Add Position X Keyframe at ${currentRelTime.toFixed(2)}s (overrides master)`
-                          }
-                          className={`p-1 rounded transition-all cursor-pointer ${
-                            hasPropertyKeyframe('position_x')
-                              ? 'text-[#38BDF8] bg-[#38BDF8]/20 shadow-[0_0_6px_rgba(56, 189, 248,0.4)]'
-                              : 'text-[#64748B] hover:text-[#38BDF8] hover:bg-[#1C202B]'
-                          }`}
-                        >
-                          <Diamond size={10} fill={hasPropertyKeyframe('position_x') ? 'currentColor' : 'none'} />
-                        </button>
-                        <span className="text-[#8A92A6] flex items-center gap-1">
-                          <span>Position X</span>
-                        </span>
-                      </div>
-                      <button
-                        onClick={() => updateClipTransform(selectedClip.id, { positionX: 0 })}
-                        title="Reset Position X to 0"
-                        className="font-mono text-[#F0F3F8] hover:text-[#38BDF8] text-[10px] cursor-pointer"
-                      >
-                        {Math.round(currentTransform.positionX)} px
-                      </button>
-                    </div>
-                    <input
-                      type="range"
-                      min={-1000}
-                      max={1000}
-                      step={2}
-                      value={currentTransform.positionX}
-                      onChange={(e) => updateClipTransform(selectedClip.id, { positionX: Number(e.target.value) })}
-                      className="w-full h-1 bg-[#1A1E27] rounded-lg appearance-none cursor-pointer accent-[#38BDF8]"
-                    />
-                  </div>
+                  <TransformSliderRow
+                    label="Position X"
+                    value={currentTransform.positionX}
+                    decimals={0}
+                    unit="px"
+                    sliderMin={-1000}
+                    sliderMax={1000}
+                    sliderStep={2}
+                    inputMin={-10000}
+                    inputMax={10000}
+                    inputStep={1}
+                    defaultValue={0}
+                    isKeyframed={hasPropertyKeyframe('position_x')}
+                    keyframeTitle={
+                      hasPropertyKeyframe('position_x')
+                        ? `Remove Position X Keyframe at ${currentRelTime.toFixed(2)}s`
+                        : `Add Position X Keyframe at ${currentRelTime.toFixed(2)}s (overrides master)`
+                    }
+                    onToggleKeyframe={() => handleTogglePropertyKeyframe('position_x', currentTransform.positionX)}
+                    onChange={(val) => updateClipTransform(selectedClip.id, { positionX: val })}
+                  />
 
                   {/* 3. Position Y */}
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          onClick={() => handleTogglePropertyKeyframe('position_y', currentTransform.positionY)}
-                          title={
-                            hasPropertyKeyframe('position_y')
-                              ? `Remove Position Y Keyframe at ${currentRelTime.toFixed(2)}s`
-                              : `Add Position Y Keyframe at ${currentRelTime.toFixed(2)}s (overrides master)`
-                          }
-                          className={`p-1 rounded transition-all cursor-pointer ${
-                            hasPropertyKeyframe('position_y')
-                              ? 'text-[#38BDF8] bg-[#38BDF8]/20 shadow-[0_0_6px_rgba(56, 189, 248,0.4)]'
-                              : 'text-[#64748B] hover:text-[#38BDF8] hover:bg-[#1C202B]'
-                          }`}
-                        >
-                          <Diamond size={10} fill={hasPropertyKeyframe('position_y') ? 'currentColor' : 'none'} />
-                        </button>
-                        <span className="text-[#8A92A6] flex items-center gap-1">
-                          <span>Position Y</span>
-                        </span>
-                      </div>
-                      <button
-                        onClick={() => updateClipTransform(selectedClip.id, { positionY: 0 })}
-                        title="Reset Position Y to 0"
-                        className="font-mono text-[#F0F3F8] hover:text-[#38BDF8] text-[10px] cursor-pointer"
-                      >
-                        {Math.round(currentTransform.positionY)} px
-                      </button>
-                    </div>
-                    <input
-                      type="range"
-                      min={-1000}
-                      max={1000}
-                      step={2}
-                      value={currentTransform.positionY}
-                      onChange={(e) => updateClipTransform(selectedClip.id, { positionY: Number(e.target.value) })}
-                      className="w-full h-1 bg-[#1A1E27] rounded-lg appearance-none cursor-pointer accent-[#38BDF8]"
-                    />
-                  </div>
+                  <TransformSliderRow
+                    label="Position Y"
+                    value={currentTransform.positionY}
+                    decimals={0}
+                    unit="px"
+                    sliderMin={-1000}
+                    sliderMax={1000}
+                    sliderStep={2}
+                    inputMin={-10000}
+                    inputMax={10000}
+                    inputStep={1}
+                    defaultValue={0}
+                    isKeyframed={hasPropertyKeyframe('position_y')}
+                    keyframeTitle={
+                      hasPropertyKeyframe('position_y')
+                        ? `Remove Position Y Keyframe at ${currentRelTime.toFixed(2)}s`
+                        : `Add Position Y Keyframe at ${currentRelTime.toFixed(2)}s (overrides master)`
+                    }
+                    onToggleKeyframe={() => handleTogglePropertyKeyframe('position_y', currentTransform.positionY)}
+                    onChange={(val) => updateClipTransform(selectedClip.id, { positionY: val })}
+                  />
 
                   {/* 4. Rotation */}
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          onClick={() => handleTogglePropertyKeyframe('rotation', currentTransform.rotation)}
-                          title={
-                            hasPropertyKeyframe('rotation')
-                              ? `Remove Rotation Keyframe at ${currentRelTime.toFixed(2)}s`
-                              : `Add Rotation Keyframe at ${currentRelTime.toFixed(2)}s (overrides master)`
-                          }
-                          className={`p-1 rounded transition-all cursor-pointer ${
-                            hasPropertyKeyframe('rotation')
-                              ? 'text-[#38BDF8] bg-[#38BDF8]/20 shadow-[0_0_6px_rgba(56, 189, 248,0.4)]'
-                              : 'text-[#64748B] hover:text-[#38BDF8] hover:bg-[#1C202B]'
-                          }`}
-                        >
-                          <Diamond size={10} fill={hasPropertyKeyframe('rotation') ? 'currentColor' : 'none'} />
-                        </button>
-                        <span className="text-[#8A92A6] flex items-center gap-1">
-                          <RotateCw size={11} className="text-[#64748B]" />
-                          <span>Rotation</span>
-                        </span>
-                      </div>
-                      <button
-                        onClick={() => updateClipTransform(selectedClip.id, { rotation: 0 })}
-                        title="Reset Rotation to 0°"
-                        className="font-mono text-[#F0F3F8] hover:text-[#38BDF8] text-[10px] cursor-pointer"
-                      >
-                        {Math.round(currentTransform.rotation)}°
-                      </button>
-                    </div>
-                    <input
-                      type="range"
-                      min={-360}
-                      max={360}
-                      step={1}
-                      value={currentTransform.rotation}
-                      onChange={(e) => updateClipTransform(selectedClip.id, { rotation: Number(e.target.value) })}
-                      className="w-full h-1 bg-[#1A1E27] rounded-lg appearance-none cursor-pointer accent-[#38BDF8]"
-                    />
-                  </div>
+                  <TransformSliderRow
+                    label="Rotation"
+                    icon={<RotateCw size={11} className="text-[#64748B]" />}
+                    value={currentTransform.rotation}
+                    decimals={0}
+                    unit="°"
+                    sliderMin={-360}
+                    sliderMax={360}
+                    sliderStep={1}
+                    inputMin={-3600}
+                    inputMax={3600}
+                    inputStep={1}
+                    defaultValue={0}
+                    isKeyframed={hasPropertyKeyframe('rotation')}
+                    keyframeTitle={
+                      hasPropertyKeyframe('rotation')
+                        ? `Remove Rotation Keyframe at ${currentRelTime.toFixed(2)}s`
+                        : `Add Rotation Keyframe at ${currentRelTime.toFixed(2)}s (overrides master)`
+                    }
+                    onToggleKeyframe={() => handleTogglePropertyKeyframe('rotation', currentTransform.rotation)}
+                    onChange={(val) => updateClipTransform(selectedClip.id, { rotation: val })}
+                  />
 
                   {/* 5. Opacity */}
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          onClick={() => handleTogglePropertyKeyframe('opacity', currentTransform.opacity)}
-                          title={
-                            hasPropertyKeyframe('opacity')
-                              ? `Remove Opacity Keyframe at ${currentRelTime.toFixed(2)}s`
-                              : `Add Opacity Keyframe at ${currentRelTime.toFixed(2)}s (overrides master)`
-                          }
-                          className={`p-1 rounded transition-all cursor-pointer ${
-                            hasPropertyKeyframe('opacity')
-                              ? 'text-[#38BDF8] bg-[#38BDF8]/20 shadow-[0_0_6px_rgba(56, 189, 248,0.4)]'
-                              : 'text-[#64748B] hover:text-[#38BDF8] hover:bg-[#1C202B]'
-                          }`}
-                        >
-                          <Diamond size={10} fill={hasPropertyKeyframe('opacity') ? 'currentColor' : 'none'} />
-                        </button>
-                        <span className="text-[#8A92A6] flex items-center gap-1">
-                          <Eye size={11} className="text-[#64748B]" />
-                          <span>Opacity</span>
-                        </span>
-                      </div>
-                      <button
-                        onClick={() => updateClipTransform(selectedClip.id, { opacity: 1.0 })}
-                        title="Reset Opacity to 100%"
-                        className="font-mono text-[#F0F3F8] hover:text-[#38BDF8] text-[10px] cursor-pointer"
-                      >
-                        {Math.round(currentTransform.opacity * 100)}%
-                      </button>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1.0}
-                      step={0.01}
-                      value={currentTransform.opacity}
-                      onChange={(e) => updateClipTransform(selectedClip.id, { opacity: Number(e.target.value) })}
-                      className="w-full h-1 bg-[#1A1E27] rounded-lg appearance-none cursor-pointer accent-[#38BDF8]"
-                    />
-                  </div>
+                  <TransformSliderRow
+                    label="Opacity"
+                    icon={<Eye size={11} className="text-[#64748B]" />}
+                    value={currentTransform.opacity}
+                    displayMultiplier={100}
+                    decimals={0}
+                    unit="%"
+                    sliderMin={0}
+                    sliderMax={1.0}
+                    sliderStep={0.01}
+                    inputMin={0}
+                    inputMax={100}
+                    inputStep={1}
+                    defaultValue={1.0}
+                    isKeyframed={hasPropertyKeyframe('opacity')}
+                    keyframeTitle={
+                      hasPropertyKeyframe('opacity')
+                        ? `Remove Opacity Keyframe at ${currentRelTime.toFixed(2)}s`
+                        : `Add Opacity Keyframe at ${currentRelTime.toFixed(2)}s (overrides master)`
+                    }
+                    onToggleKeyframe={() => handleTogglePropertyKeyframe('opacity', currentTransform.opacity)}
+                    onChange={(val) => updateClipTransform(selectedClip.id, { opacity: val })}
+                  />
 
                   {/* 6. Video Opacity Fade In / Fade Out */}
                   <div className="pt-2 border-t border-[#1C202B] space-y-1.5">

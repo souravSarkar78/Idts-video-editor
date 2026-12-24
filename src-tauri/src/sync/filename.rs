@@ -936,6 +936,8 @@ pub fn sync_active_timeline_tracks(
                     track_id: track.id.clone(),
                     offset_ms: start_ms,
                     offset_seconds: start_ms as f64 / 1000.0,
+                    base_offset_ms: Some(start_ms),
+                    base_offset_seconds: Some(start_ms as f64 / 1000.0),
                     timestamp: ts.map(|t| t.format_standard()),
                 });
             }
@@ -967,7 +969,7 @@ pub fn sync_active_timeline_tracks(
             });
 
         for offset in offsets {
-            // Master camera clips are never shifted by camera manual offset
+            // Master camera clips are never given a secondary offset
             if offset.track_id == ref_track_id {
                 continue;
             }
@@ -976,13 +978,34 @@ pub fn sync_active_timeline_tracks(
             if let Some(track_offset) = results.iter_mut().find(|r| r.track_id == offset.track_id) {
                 if let Some(clip_offsets) = &mut track_offset.clip_offsets {
                     for co in clip_offsets.iter_mut() {
-                        co.offset_ms = (co.offset_ms + add_ms).max(0);
+                        co.offset_ms += add_ms;
                         co.offset_seconds = co.offset_ms as f64 / 1000.0;
                     }
-                    let new_min_ms = clip_offsets.iter().map(|c| c.offset_ms).min().unwrap_or(0);
-                    track_offset.offset_ms = new_min_ms;
-                    track_offset.offset_seconds = new_min_ms as f64 / 1000.0;
                 }
+            }
+        }
+
+        // Normalize all tracks forward if any negative offset pushes a clip before 0ms
+        let min_ms = results
+            .iter()
+            .filter_map(|r| r.clip_offsets.as_ref())
+            .flat_map(|cos| cos.iter().map(|c| c.offset_ms))
+            .min()
+            .unwrap_or(0);
+
+        let global_shift_ms = if min_ms < 0 { -min_ms } else { 0 };
+
+        for track_offset in results.iter_mut() {
+            if let Some(clip_offsets) = &mut track_offset.clip_offsets {
+                if global_shift_ms > 0 {
+                    for co in clip_offsets.iter_mut() {
+                        co.offset_ms += global_shift_ms;
+                        co.offset_seconds = co.offset_ms as f64 / 1000.0;
+                    }
+                }
+                let new_min_ms = clip_offsets.iter().map(|c| c.offset_ms).min().unwrap_or(0);
+                track_offset.offset_ms = new_min_ms;
+                track_offset.offset_seconds = new_min_ms as f64 / 1000.0;
             }
         }
     }
@@ -1295,5 +1318,60 @@ mod tests {
         // Audio started at 19:38:25 (anchor 0 ms); Video started at 19:38:30 (+5000 ms)
         assert_eq!(audio_off.offset_ms, 0);
         assert_eq!(video_off.offset_ms, 5000);
+    }
+
+    #[test]
+    fn test_sync_with_negative_camera_offset_normalizes_timeline() {
+        let mut track_v = MediaTrack::new("track-v", "Video 1", TrackType::Video);
+        track_v.clips.push(Clip::new(
+            "clip-v",
+            "track-v",
+            "D:\\Camera\\VID_20261209_193825.mp4",
+            0,
+            30000,
+        ));
+
+        let mut track_a = MediaTrack::new("track-a", "Audio 1", TrackType::Audio);
+        let mut audio_clip = Clip::new(
+            "clip-a",
+            "track-a",
+            "D:\\Audio\\AUDIO_20261209_193825.wav",
+            0,
+            30000,
+        );
+        audio_clip.media_type = Some(MediaType::Audio);
+        track_a.clips.push(audio_clip);
+
+        let request = SyncRequest {
+            mode: crate::models::ipc::SyncMode::Filename,
+            pattern: None,
+            video_pattern: Some("VID_{YYYY}{MM}{DD}_{HH}{mm}{ss}".to_string()),
+            audio_pattern: Some("AUDIO_{YYYY}{MM}{DD}_{HH}{mm}{ss}".to_string()),
+            tracks: vec![track_v, track_a],
+            reference_track_id: Some("track-v".to_string()),
+            track_ids: None,
+            placement_mode: Some(SyncPlacementMode::Compact),
+            max_gap_seconds: Some(0.0),
+            camera_offsets: Some(vec![crate::models::ipc::CameraTimeOffset {
+                track_id: "track-a".to_string(),
+                sign: "-".to_string(),
+                days: 0,
+                hours: 0,
+                minutes: 0,
+                seconds: -3,
+                milliseconds: 0,
+                total_offset_seconds: -3.0,
+            }]),
+        };
+
+        let offsets = sync_active_timeline_tracks(&request).expect("sync with negative offset");
+        let audio_off = offsets.iter().find(|o| o.track_id == "track-a").unwrap();
+        let video_off = offsets.iter().find(|o| o.track_id == "track-v").unwrap();
+
+        // Audio shifted -3s relative to Video -> Audio at 0ms, Video shifted to +3000ms
+        assert_eq!(audio_off.offset_ms, 0);
+        assert_eq!(video_off.offset_ms, 3000);
+        let audio_clip_off = audio_off.clip_offsets.as_ref().unwrap()[0].clone();
+        assert_eq!(audio_clip_off.base_offset_ms, Some(0));
     }
 }
