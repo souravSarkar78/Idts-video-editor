@@ -71,6 +71,14 @@ pub enum ResolutionPreset {
     Vertical9_16,
     #[serde(rename = "portrait_4_5", alias = "Portrait4_5", alias = "4:5")]
     Portrait4_5,
+    #[serde(rename = "portrait_3_4", alias = "Portrait3_4", alias = "3:4")]
+    Portrait3_4,
+    #[serde(rename = "portrait_2_3", alias = "Portrait2_3", alias = "2:3")]
+    Portrait2_3,
+    #[serde(rename = "portrait_9_19_5", alias = "Portrait9_19_5", alias = "9:19.5")]
+    Portrait9_19_5,
+    #[serde(rename = "portrait_9_20", alias = "Portrait9_20", alias = "9:20")]
+    Portrait9_20,
     #[serde(rename = "square_1_1", alias = "Square1_1", alias = "1:1")]
     Square1_1,
     #[serde(rename = "ultrawide_21_9", alias = "Ultrawide21_9", alias = "21:9")]

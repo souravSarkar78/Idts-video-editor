@@ -896,6 +896,8 @@ export interface TimelineState {
     speed?: number
   ) => void;
   splitClipAtPlayhead: (clipId?: string | string[]) => void;
+  trimLeftAtPlayhead: (clipId?: string | string[]) => void;
+  trimRightAtPlayhead: (clipId?: string | string[]) => void;
   deleteClip: (clipId: string) => void;
   deleteSelectedClips: () => void;
   selectClip: (clipId: string | null, isMulti?: boolean) => void;
@@ -5053,6 +5055,304 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
         transitions: updatedTransitions,
         selectedClipIds: newlyCreatedSecondPartIds.length > 0 ? newlyCreatedSecondPartIds : state.selectedClipIds,
         selectedClipId: newlyCreatedSecondPartIds.length > 0 ? newlyCreatedSecondPartIds[0] : state.selectedClipId,
+        isDirty: true,
+      };
+    });
+  },
+
+  trimLeftAtPlayhead: (targetClipId) => {
+    const { playhead, tracks, selectedClipId, selectedClipIds } = get();
+    let targetIds: string[] = [];
+
+    if (Array.isArray(targetClipId)) {
+      targetIds = targetClipId;
+    } else if (typeof targetClipId === 'string' && targetClipId) {
+      targetIds =
+        selectedClipIds && selectedClipIds.length > 1 && selectedClipIds.includes(targetClipId)
+          ? [...selectedClipIds]
+          : [targetClipId];
+    } else if (selectedClipIds && selectedClipIds.length > 0) {
+      targetIds = [...selectedClipIds];
+    } else if (selectedClipId) {
+      targetIds = [selectedClipId];
+    } else {
+      targetIds = tracks
+        .filter((t) => !t.locked && !t.isLocked)
+        .flatMap((t) => t.clips)
+        .filter((c) => {
+          const s = c.startPositionSeconds || 0;
+          const d = c.durationSeconds || 0;
+          return playhead > s + 0.005 && playhead < s + d - 0.05;
+        })
+        .map((c) => c.id);
+    }
+
+    if (targetIds.length === 0) return;
+    const targetSet = new Set(targetIds);
+
+    let maxShift = 0;
+    let earliestClipStart: number | null = null;
+    for (const track of tracks) {
+      if (track.locked || track.isLocked) continue;
+      for (const clip of track.clips) {
+        if (!targetSet.has(clip.id)) continue;
+        const s = clip.startPositionSeconds || 0;
+        const d = clip.durationSeconds || 0;
+        if (playhead > s + 0.005 && playhead < s + d - 0.05) {
+          const trimDelta = playhead - s;
+          if (trimDelta > maxShift) maxShift = trimDelta;
+          if (earliestClipStart === null || s < earliestClipStart) earliestClipStart = s;
+        }
+      }
+    }
+
+    if (maxShift <= 0.005) return;
+    get().pushHistory();
+
+    set((state) => {
+      const updatedTracks = state.tracks.map((track) => {
+        if (track.locked || track.isLocked) return track;
+        let trackModified = false;
+
+        // Track maximum trimmed amount on clips ending before/at playhead in ripple mode
+        let trackRippleShift = 0;
+        let rippleBoundary = Infinity;
+        for (const c of track.clips) {
+          if (!targetSet.has(c.id)) continue;
+          const s = c.startPositionSeconds || 0;
+          const d = c.durationSeconds || 0;
+          if (playhead > s + 0.005 && playhead < s + d - 0.05) {
+            trackRippleShift = Math.max(trackRippleShift, playhead - s);
+            rippleBoundary = Math.min(rippleBoundary, s + d);
+          }
+        }
+        const effectiveShift = state.isRippleMode
+          ? (trackRippleShift > 0 ? trackRippleShift : maxShift)
+          : 0;
+
+        const nextClips = track.clips.map((clip) => {
+          const clipStart = clip.startPositionSeconds || 0;
+          const clipDur = clip.durationSeconds || 0;
+          const clipEnd = clipStart + clipDur;
+
+          if (targetSet.has(clip.id) && playhead > clipStart + 0.005 && playhead < clipEnd - 0.05) {
+            trackModified = true;
+            const trimDelta = playhead - clipStart;
+            const clipSpeed = clip.speedProfile?.speedMultiplier ?? 1.0;
+            const newIn = (clip.inPointSeconds || 0) + trimDelta * clipSpeed;
+            const newDur = Math.max(0.05, clipDur - trimDelta);
+            const newOut = newIn + newDur * clipSpeed;
+            const newStart = state.isRippleMode ? clipStart : playhead;
+
+            const nextVolKf = clip.volumeKeyframes
+              ? clip.volumeKeyframes
+                  .filter((k) => k.time >= trimDelta)
+                  .map((k) => ({ ...k, time: Number((k.time - trimDelta).toFixed(3)) }))
+              : undefined;
+
+            const nextAp = clip.audioProcessing
+              ? {
+                  ...clip.audioProcessing,
+                  volumeKeyframes: (clip.audioProcessing.volumeKeyframes || [])
+                    .filter((k) => k.time >= trimDelta)
+                    .map((k) => ({ ...k, time: Number((k.time - trimDelta).toFixed(3)) })),
+                }
+              : undefined;
+
+            let nextPeaks = clip.waveformPeaks;
+            if (clip.waveformPeaks && clip.waveformPeaks.length > 0 && clipDur > 0) {
+              const splitIdx = Math.round(
+                clip.waveformPeaks.length * Math.max(0, Math.min(1, trimDelta / clipDur))
+              );
+              nextPeaks = clip.waveformPeaks.slice(splitIdx);
+            }
+
+            const nextKeyframes = clip.keyframeTracks
+              ? clip.keyframeTracks.map((kt) => ({
+                  ...kt,
+                  keyframes: kt.keyframes
+                    .filter((k) => k.time >= trimDelta)
+                    .map((k) => ({ ...k, time: Number((k.time - trimDelta).toFixed(3)) })),
+                }))
+              : undefined;
+
+            return {
+              ...clip,
+              inPointSeconds: newIn,
+              outPointSeconds: newOut,
+              sourceOffsetMs: Math.round(newIn * 1000),
+              startPositionSeconds: newStart,
+              startTimeMs: Math.round(newStart * 1000),
+              durationSeconds: newDur,
+              durationMs: Math.round(newDur * 1000),
+              volumeKeyframes: nextVolKf,
+              audioProcessing: nextAp,
+              waveformPeaks: nextPeaks,
+              keyframeTracks: nextKeyframes,
+            };
+          }
+
+          if (state.isRippleMode && effectiveShift > 0 && clipStart >= rippleBoundary - 0.05) {
+            trackModified = true;
+            const shiftedStart = Math.max(0, clipStart - effectiveShift);
+            return {
+              ...clip,
+              startPositionSeconds: shiftedStart,
+              startTimeMs: Math.round(shiftedStart * 1000),
+            };
+          }
+
+          return clip;
+        });
+
+        return trackModified ? { ...track, clips: nextClips } : track;
+      });
+
+      return {
+        tracks: updatedTracks,
+        playhead:
+          state.isRippleMode && earliestClipStart !== null ? earliestClipStart : state.playhead,
+        isDirty: true,
+      };
+    });
+  },
+
+  trimRightAtPlayhead: (targetClipId) => {
+    const { playhead, tracks, selectedClipId, selectedClipIds } = get();
+    let targetIds: string[] = [];
+
+    if (Array.isArray(targetClipId)) {
+      targetIds = targetClipId;
+    } else if (typeof targetClipId === 'string' && targetClipId) {
+      targetIds =
+        selectedClipIds && selectedClipIds.length > 1 && selectedClipIds.includes(targetClipId)
+          ? [...selectedClipIds]
+          : [targetClipId];
+    } else if (selectedClipIds && selectedClipIds.length > 0) {
+      targetIds = [...selectedClipIds];
+    } else if (selectedClipId) {
+      targetIds = [selectedClipId];
+    } else {
+      targetIds = tracks
+        .filter((t) => !t.locked && !t.isLocked)
+        .flatMap((t) => t.clips)
+        .filter((c) => {
+          const s = c.startPositionSeconds || 0;
+          const d = c.durationSeconds || 0;
+          return playhead > s + 0.05 && playhead < s + d - 0.005;
+        })
+        .map((c) => c.id);
+    }
+
+    if (targetIds.length === 0) return;
+    const targetSet = new Set(targetIds);
+
+    let maxRemoved = 0;
+    for (const track of tracks) {
+      if (track.locked || track.isLocked) continue;
+      for (const clip of track.clips) {
+        if (!targetSet.has(clip.id)) continue;
+        const s = clip.startPositionSeconds || 0;
+        const d = clip.durationSeconds || 0;
+        if (playhead > s + 0.05 && playhead < s + d - 0.005) {
+          const removed = s + d - playhead;
+          if (removed > maxRemoved) maxRemoved = removed;
+        }
+      }
+    }
+
+    if (maxRemoved <= 0.005) return;
+    get().pushHistory();
+
+    set((state) => {
+      const updatedTracks = state.tracks.map((track) => {
+        if (track.locked || track.isLocked) return track;
+        let trackModified = false;
+
+        let trackRippleShift = 0;
+        let rippleBoundary = Infinity;
+        for (const c of track.clips) {
+          if (!targetSet.has(c.id)) continue;
+          const s = c.startPositionSeconds || 0;
+          const d = c.durationSeconds || 0;
+          if (playhead > s + 0.05 && playhead < s + d - 0.005) {
+            trackRippleShift = Math.max(trackRippleShift, s + d - playhead);
+            rippleBoundary = Math.min(rippleBoundary, s + d);
+          }
+        }
+        const effectiveShift = state.isRippleMode
+          ? (trackRippleShift > 0 ? trackRippleShift : maxRemoved)
+          : 0;
+
+        const nextClips = track.clips.map((clip) => {
+          const clipStart = clip.startPositionSeconds || 0;
+          const clipDur = clip.durationSeconds || 0;
+          const clipEnd = clipStart + clipDur;
+
+          if (targetSet.has(clip.id) && playhead > clipStart + 0.05 && playhead < clipEnd - 0.005) {
+            trackModified = true;
+            const newDur = Math.max(0.05, playhead - clipStart);
+            const clipSpeed = clip.speedProfile?.speedMultiplier ?? 1.0;
+            const newOut = (clip.inPointSeconds || 0) + newDur * clipSpeed;
+
+            const nextVolKf = clip.volumeKeyframes
+              ? clip.volumeKeyframes.filter((k) => k.time <= newDur)
+              : undefined;
+
+            const nextAp = clip.audioProcessing
+              ? {
+                  ...clip.audioProcessing,
+                  volumeKeyframes: (clip.audioProcessing.volumeKeyframes || []).filter(
+                    (k) => k.time <= newDur
+                  ),
+                }
+              : undefined;
+
+            let nextPeaks = clip.waveformPeaks;
+            if (clip.waveformPeaks && clip.waveformPeaks.length > 0 && clipDur > 0) {
+              const splitIdx = Math.round(
+                clip.waveformPeaks.length * Math.max(0, Math.min(1, newDur / clipDur))
+              );
+              nextPeaks = clip.waveformPeaks.slice(0, splitIdx);
+            }
+
+            const nextKeyframes = clip.keyframeTracks
+              ? clip.keyframeTracks.map((kt) => ({
+                  ...kt,
+                  keyframes: kt.keyframes.filter((k) => k.time <= newDur),
+                }))
+              : undefined;
+
+            return {
+              ...clip,
+              outPointSeconds: newOut,
+              durationSeconds: newDur,
+              durationMs: Math.round(newDur * 1000),
+              volumeKeyframes: nextVolKf,
+              audioProcessing: nextAp,
+              waveformPeaks: nextPeaks,
+              keyframeTracks: nextKeyframes,
+            };
+          }
+
+          if (state.isRippleMode && effectiveShift > 0 && clipStart >= rippleBoundary - 0.05) {
+            trackModified = true;
+            const shiftedStart = Math.max(0, clipStart - effectiveShift);
+            return {
+              ...clip,
+              startPositionSeconds: shiftedStart,
+              startTimeMs: Math.round(shiftedStart * 1000),
+            };
+          }
+
+          return clip;
+        });
+
+        return trackModified ? { ...track, clips: nextClips } : track;
+      });
+
+      return {
+        tracks: updatedTracks,
         isDirty: true,
       };
     });

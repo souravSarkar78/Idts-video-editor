@@ -58,6 +58,20 @@ export const SHORTCUT_DEFINITIONS: ShortcutAction[] = [
     description: 'Slice selected clip or all clips at current playhead',
   },
   {
+    id: 'trim_left',
+    label: 'Trim Left to Playhead',
+    category: 'Timeline',
+    defaultKey: 'q',
+    description: 'Delete/trim clip start up to playhead',
+  },
+  {
+    id: 'trim_right',
+    label: 'Trim Right to Playhead',
+    category: 'Timeline',
+    defaultKey: 'w',
+    description: 'Delete/trim clip end from playhead',
+  },
+  {
     id: 'delete_clip',
     label: 'Delete Selected Clip',
     category: 'Timeline',

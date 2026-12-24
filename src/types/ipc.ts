@@ -13,6 +13,10 @@ export type ResolutionPreset =
   | 'landscape_16_9'
   | 'vertical_9_16'
   | 'portrait_4_5'
+  | 'portrait_3_4'
+  | 'portrait_2_3'
+  | 'portrait_9_19_5'
+  | 'portrait_9_20'
   | 'square_1_1'
   | 'ultrawide_21_9'
   | 'custom';

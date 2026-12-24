@@ -40,6 +40,25 @@ let sharedAudioContext: AudioContext | null = null;
 const trackDspMap = new Map<string, TrackDspStrip>();
 const audioBufferCache = new Map<string, AudioBuffer>();
 const pendingBufferLoads = new Map<string, Promise<AudioBuffer | null>>();
+const failedBufferLoads = new Set<string>();
+const bufferLoadedListeners = new Set<(filePath: string) => void>();
+
+/**
+ * Subscribes to decoded AudioBuffer completion events so preview players immediately engage Web Audio DSP.
+ */
+export function subscribeAudioBufferLoaded(listener: (filePath: string) => void): () => void {
+  bufferLoadedListeners.add(listener);
+  return () => {
+    bufferLoadedListeners.delete(listener);
+  };
+}
+
+/**
+ * Returns true if decoding this path previously failed (e.g. silent video with no audio stream).
+ */
+export function hasAudioBufferLoadFailed(filePath: string): boolean {
+  return Boolean(filePath && failedBufferLoads.has(filePath));
+}
 
 /**
  * Returns a shared browser AudioContext, resuming it if suspended.
@@ -231,7 +250,9 @@ export function getInterpolatedVolumeDb(clip?: Clip | null, offsetSec: number = 
  */
 export function registerAudioBuffer(filePath: string, buffer: AudioBuffer): void {
   if (filePath && buffer) {
+    failedBufferLoads.delete(filePath);
     audioBufferCache.set(filePath, buffer);
+    bufferLoadedListeners.forEach((listener) => listener(filePath));
   }
 }
 
@@ -248,8 +269,10 @@ export function getCachedAudioBuffer(filePath: string): AudioBuffer | null {
 export function purgeAudioBufferCache(filePath?: string): void {
   if (filePath) {
     audioBufferCache.delete(filePath);
+    failedBufferLoads.delete(filePath);
   } else {
     audioBufferCache.clear();
+    failedBufferLoads.clear();
   }
 }
 
@@ -259,7 +282,8 @@ export function purgeAudioBufferCache(filePath?: string): void {
  */
 export async function loadAudioBuffer(filePath: string): Promise<AudioBuffer | null> {
   if (!filePath) return null;
-  const isVideoContainer = /\.(mp4|mov|mkv|avi|m4v|webm)$/i.test(filePath);
+  if (failedBufferLoads.has(filePath)) return null;
+  const isVideoContainer = /\.(mp4|mov|mkv|avi|m4v|webm|mts|m2ts|ts|flv|wmv|3gp|mpg|mpeg|ogv)$/i.test(filePath);
   const hasTauri = typeof window !== 'undefined' && Boolean((window as any).__TAURI_INTERNALS__);
   // In browser-only mode without Tauri backend, skip video container decodeAudioData
   if (isVideoContainer && !hasTauri) {
@@ -378,9 +402,12 @@ export async function loadAudioBuffer(filePath: string): Promise<AudioBuffer | n
         }
       }
 
+      failedBufferLoads.delete(filePath);
       audioBufferCache.set(filePath, decoded);
+      bufferLoadedListeners.forEach((listener) => listener(filePath));
       return decoded;
     } catch (err) {
+      failedBufferLoads.add(filePath);
       console.warn('Failed to load audio buffer for:', filePath, err);
       return null;
     } finally {
@@ -504,10 +531,10 @@ export function updateTrackDspParameters(
   const totalDb = baseDb + duckDb;
 
   const linearGain = isMuted || totalDb <= -58 ? 0 : Math.pow(10, totalDb / 20);
-  const bass = options.bassGain ?? 0;
-  const mid = options.midGain ?? 0;
-  const treble = options.trebleGain ?? 0;
-  const pan = Math.max(-1.0, Math.min(1.0, options.pan ?? 0));
+  const bass = Number.isFinite(options.bassGain) ? Math.max(-15, Math.min(15, options.bassGain!)) : 0;
+  const mid = Number.isFinite(options.midGain) ? Math.max(-15, Math.min(15, options.midGain!)) : 0;
+  const treble = Number.isFinite(options.trebleGain) ? Math.max(-15, Math.min(15, options.trebleGain!)) : 0;
+  const pan = Number.isFinite(options.pan) ? Math.max(-1.0, Math.min(1.0, options.pan!)) : 0;
   const noiseReduction = Boolean(options.noiseReductionEnabled);
   const cutoffHz = options.highPassEnabled
     ? Math.max(20, Math.min(500, options.highPassHz ?? 80))
@@ -520,6 +547,24 @@ export function updateTrackDspParameters(
   const compThreshold = dynEnabled ? -16 : 0;
   const limiterRatio = dynEnabled ? 20 : 1;
   const limiterThreshold = dynEnabled ? Math.max(-12, Math.min(-0.1, options.ceilingDb ?? -1.0)) : 0;
+
+  const applyDirect = () => {
+    strip.rumbleFilter.frequency.value = cutoffHz;
+    strip.rumbleFilter2.frequency.value = cutoffHz;
+    strip.bassFilter.gain.value = bass;
+    strip.midFilter.gain.value = mid;
+    strip.trebleFilter.gain.value = treble;
+    strip.pannerNode.pan.value = pan;
+    strip.gainNode.gain.value = linearGain;
+    strip.compressorNode.threshold.value = compThreshold;
+    strip.compressorNode.ratio.value = compRatio;
+    strip.limiterNode.threshold.value = limiterThreshold;
+    strip.limiterNode.ratio.value = limiterRatio;
+  };
+
+  if (ctx.state !== 'running') {
+    applyDirect();
+  }
 
   try {
     strip.rumbleFilter.frequency.setTargetAtTime(cutoffHz, now, 0.015);
@@ -534,17 +579,7 @@ export function updateTrackDspParameters(
     strip.limiterNode.threshold.setTargetAtTime(limiterThreshold, now, 0.01);
     strip.limiterNode.ratio.setTargetAtTime(limiterRatio, now, 0.01);
   } catch {
-    strip.rumbleFilter.frequency.value = cutoffHz;
-    strip.rumbleFilter2.frequency.value = cutoffHz;
-    strip.bassFilter.gain.value = bass;
-    strip.midFilter.gain.value = mid;
-    strip.trebleFilter.gain.value = treble;
-    strip.pannerNode.pan.value = pan;
-    strip.gainNode.gain.value = linearGain;
-    strip.compressorNode.threshold.value = compThreshold;
-    strip.compressorNode.ratio.value = compRatio;
-    strip.limiterNode.threshold.value = limiterThreshold;
-    strip.limiterNode.ratio.value = limiterRatio;
+    applyDirect();
   }
 }
 
@@ -571,6 +606,11 @@ export function startTrackBufferPlayback(
       strip.activeSource.disconnect();
     } catch {}
     strip.activeSource = null;
+    strip.activeSourcePath = null;
+  }
+
+  if (offsetSec >= audioBuffer.duration - 0.02) {
+    return;
   }
 
   const source = ctx.createBufferSource();

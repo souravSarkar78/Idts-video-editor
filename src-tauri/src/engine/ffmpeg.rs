@@ -916,7 +916,24 @@ pub fn execute_export<R: Runtime>(
                 },
                 color_grading: clip.color_grading.clone(),
                 track_grading: track.track_grading.clone(),
-                audio_processing: clip.audio_processing.clone(),
+                audio_processing: clip.audio_processing.clone().or_else(|| {
+                    let b = clip.bass_gain.unwrap_or(0.0);
+                    let m = clip.mid_gain.unwrap_or(0.0);
+                    let t = clip.treble_gain.unwrap_or(0.0);
+                    let p = clip.pan.unwrap_or(0.0);
+                    if b.abs() > 0.05 || m.abs() > 0.05 || t.abs() > 0.05 || p.abs() > 0.05 {
+                        Some(crate::models::ipc::AudioProcessingSettings {
+                            gain_db: clip.volume_db.unwrap_or(0.0),
+                            pan: p,
+                            bass_gain: b,
+                            mid_gain: m,
+                            treble_gain: t,
+                            ..Default::default()
+                        })
+                    } else {
+                        None
+                    }
+                }),
                 source_width: clip.metadata.as_ref().and_then(|m| m.effective_width.or(m.width)),
                 source_height: clip.metadata.as_ref().and_then(|m| m.effective_height.or(m.height)),
                 has_effective_dims: clip.metadata.as_ref().map_or(false, |m| m.effective_width.is_some()),
@@ -1849,7 +1866,7 @@ fn run_ffmpeg_export_process<R: Runtime>(
                     a_filters.push(format!("highpass=f={:.0},highpass=f={:.0}", hp_hz, hp_hz));
                 }
                 if ap.bass_gain.abs() > 0.05 {
-                    a_filters.push(format!("bass=g={:.1}:f=100", ap.bass_gain.clamp(-15.0, 15.0)));
+                    a_filters.push(format!("bass=g={:.1}:f=100:t=s:w=1.0", ap.bass_gain.clamp(-15.0, 15.0)));
                 }
                 if ap.mid_gain.abs() > 0.05 {
                     a_filters.push(format!(
@@ -1858,7 +1875,7 @@ fn run_ffmpeg_export_process<R: Runtime>(
                     ));
                 }
                 if ap.treble_gain.abs() > 0.05 {
-                    a_filters.push(format!("treble=g={:.1}:f=8000", ap.treble_gain.clamp(-15.0, 15.0)));
+                    a_filters.push(format!("treble=g={:.1}:f=8000:t=s:w=1.0", ap.treble_gain.clamp(-15.0, 15.0)));
                 }
                 if ap.dynamics_enabled == Some(true) {
                     let ratio = ap.compressor_ratio.unwrap_or(3.0).clamp(1.0, 20.0);

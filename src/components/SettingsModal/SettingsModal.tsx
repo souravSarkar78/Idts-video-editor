@@ -28,6 +28,7 @@ import { useTimelineStore } from '../../store/timelineStore';
 import { ScalingMode } from '../../types/ipc';
 import {
   RESOLUTION_PRESET_OPTIONS,
+  RESOLUTION_PRESET_GROUPS,
   SCALING_MODE_OPTIONS,
   normalizeEvenDimension,
   findPresetOptionId,
@@ -350,7 +351,7 @@ export const SettingsModal: React.FC = () => {
                       <span>Project Canvas & Aspect Ratio</span>
                     </h3>
                     <p className="text-[11px] text-[#64748B] leading-relaxed">
-                      Configure timeline resolution, mobile vertical aspect ratios (9:16 Reels / Shorts / TikTok), or custom even-aligned dimensions.
+                      Configure timeline resolution, mobile & social aspect ratios (9:16 Reels / Shorts / TikTok, 4:5, 3:4, 2:3, phone screens), or custom even-aligned dimensions.
                     </p>
                   </div>
 
@@ -363,7 +364,9 @@ export const SettingsModal: React.FC = () => {
                           width: curW >= curH ? '44px' : undefined,
                           height: curH > curW ? '44px' : undefined,
                         }}
-                        className="max-w-full max-h-full rounded-[3px] border border-[#38BDF8]/70 bg-[#38BDF8]/15 flex items-center justify-center text-[8px] font-mono font-bold text-[#38BDF8]"
+                        className={`max-w-full max-h-full rounded-[3px] border border-[#38BDF8]/70 bg-[#38BDF8]/15 flex items-center justify-center font-mono font-bold text-[#38BDF8] leading-none whitespace-nowrap ${
+                          aspectLabel.length > 4 ? 'text-[6.5px] tracking-tighter' : 'text-[8px]'
+                        }`}
                       >
                         {aspectLabel}
                       </div>
@@ -404,12 +407,18 @@ export const SettingsModal: React.FC = () => {
                     }}
                     className="w-full px-3 py-2 bg-[#14161B] border border-[#222630] rounded-md text-xs font-mono text-[#F0F3F8] focus:outline-none focus:border-[#38BDF8]/50 cursor-pointer"
                   >
-                    {RESOLUTION_PRESET_OPTIONS.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {opt.label}
-                      </option>
+                    {RESOLUTION_PRESET_GROUPS.map((group) => (
+                      <optgroup key={group.category} label={group.label} className="bg-[#0D0E11] text-[#94A3B8]">
+                        {RESOLUTION_PRESET_OPTIONS.filter((opt) => opt.category === group.category).map((opt) => (
+                          <option key={opt.id} value={opt.id} className="bg-[#14161B] text-[#F0F3F8]">
+                            {opt.label}
+                          </option>
+                        ))}
+                      </optgroup>
                     ))}
-                    <option value="custom">Custom (Manual Width × Height)...</option>
+                    <option value="custom" className="bg-[#14161B] text-[#F0F3F8]">
+                      Custom (Manual Width × Height)...
+                    </option>
                   </select>
                 </div>
 

@@ -744,6 +744,37 @@ export const MousePointer: React.FC<IconProps> = ({ size = 24, color = 'currentC
   </svg>
 );
 
+export const TrimEdge: React.FC<IconProps> = ({ size = 24, color = 'currentColor', strokeWidth = 2, className, ...props }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" className={className} {...props}>
+    <line x1="3" y1="4" x2="3" y2="20" />
+    <line x1="21" y1="4" x2="21" y2="20" />
+    <line x1="7" y1="12" x2="17" y2="12" />
+    <polyline points="10 9 7 12 10 15" />
+    <polyline points="14 9 17 12 14 15" />
+  </svg>
+);
+
+export const SplitBrackets: React.FC<IconProps> = ({ size = 24, color = 'currentColor', strokeWidth = 2, className, ...props }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="square" strokeLinejoin="miter" className={className} {...props}>
+    <path d="M5 4h4v16H5" />
+    <path d="M19 4h-4v16h4" />
+  </svg>
+);
+
+export const TrimLeftBrackets: React.FC<IconProps> = ({ size = 24, color = 'currentColor', strokeWidth = 2, className, ...props }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="square" strokeLinejoin="miter" className={className} {...props}>
+    <path d="M5 4h1.5 M8.5 4h0.5 M5 20h1.5 M8.5 20h0.5 M9 4v2 M9 9v2 M9 13v2 M9 18v2" />
+    <path d="M19 4h-4v16h4" />
+  </svg>
+);
+
+export const TrimRightBrackets: React.FC<IconProps> = ({ size = 24, color = 'currentColor', strokeWidth = 2, className, ...props }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="square" strokeLinejoin="miter" className={className} {...props}>
+    <path d="M5 4h4v16H5" />
+    <path d="M19 4h-1.5 M15.5 4h-0.5 M19 20h-1.5 M15.5 20h-0.5 M15 4v2 M15 9v2 M15 13v2 M15 18v2" />
+  </svg>
+);
+
 export const Grid3X3: React.FC<IconProps> = Grid;
 export const AlertTriangle: React.FC<IconProps> = AlertCircle;
 
@@ -756,7 +787,7 @@ const allIcons = {
   Upload, Grid, List, Plus, Trash2, Search, RotateCcw, Check, Scissors, Wand2, Tv, ArrowRight, Gauge, Cpu, Settings, Magnet,
   FilePlus, Save, SaveAll, Keyboard, Command, Info, Undo2, Redo2,
   ArrowLeft, ArrowUp, ArrowDown, MoveRight, Sun, Moon, Palette, Thermometer,
-  Diamond, RotateCw, Move, MousePointer, AlignLeft, AlignCenter, AlignRight, Subtitles, Loader2, Compass,
+  Diamond, RotateCw, Move, MousePointer, TrimEdge, SplitBrackets, TrimLeftBrackets, TrimRightBrackets, AlignLeft, AlignCenter, AlignRight, Subtitles, Loader2, Compass,
   Radio, Square, MicOff, Activity, Pipette, BarChart2, ShieldCheck, Link
 };
 

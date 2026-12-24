@@ -23,8 +23,13 @@ import {
   calculateTotalProjectDuration,
 } from '../../store/timelineStore';
 import { ExportConfig } from '../../types/ipc';
+import {
+  RESOLUTION_PRESET_OPTIONS,
+  RESOLUTION_PRESET_GROUPS,
+  findPresetOptionId,
+} from '../../utils/resolutionPresets';
 
-export type ResolutionOption = '1080p' | '9_16_1080p' | '9_16_4k' | '2K' | '2.7K' | '4K' | '720p' | 'custom';
+export type ResolutionOption = string;
 
 export const ExportModal: React.FC = () => {
   const {
@@ -52,7 +57,7 @@ export const ExportModal: React.FC = () => {
   );
 
   const [outputPath, setOutputPath] = useState<string>('D:\\Programming-Projects\\video-editor\\Master_Render.mp4');
-  const [resolution, setResolution] = useState<ResolutionOption>('1080p');
+  const [resolution, setResolution] = useState<ResolutionOption>('landscape_1080p');
   const [customWidth, setCustomWidth] = useState<number>(project.width || 1920);
   const [customHeight, setCustomHeight] = useState<number>(project.height || 1080);
   const [lockAspectRatio, setLockAspectRatio] = useState<boolean>(true);
@@ -70,15 +75,8 @@ export const ExportModal: React.FC = () => {
     setCustomWidth(w);
     setCustomHeight(h);
     setFps(project.fps || 30);
-    if (w === 1920 && h === 1080) setResolution('1080p');
-    else if (w === 1080 && h === 1920) setResolution('9_16_1080p');
-    else if (w === 2160 && h === 3840) setResolution('9_16_4k');
-    else if (w === 3840 && h === 2160) setResolution('4K');
-    else if (w === 2560 && h === 1440) setResolution('2K');
-    else if (w === 2704 && h === 1520) setResolution('2.7K');
-    else if (w === 1280 && h === 720) setResolution('720p');
-    else setResolution('custom');
-  }, [isExportModalOpen, project.width, project.height, project.fps]);
+    setResolution(findPresetOptionId(w, h, project.preset));
+  }, [isExportModalOpen, project.width, project.height, project.fps, project.preset]);
 
   const handleWidthChange = (newWidth: number) => {
     const validW = Math.max(0, Math.min(8192, newWidth));
@@ -185,27 +183,15 @@ export const ExportModal: React.FC = () => {
 
     let width = 1920;
     let height = 1080;
-    if (resolution === '4K') {
-      width = 3840;
-      height = 2160;
-    } else if (resolution === '9_16_1080p') {
-      width = 1080;
-      height = 1920;
-    } else if (resolution === '9_16_4k') {
-      width = 2160;
-      height = 3840;
-    } else if (resolution === '2.7K') {
-      width = 2704;
-      height = 1520;
-    } else if (resolution === '2K') {
-      width = 2560;
-      height = 1440;
-    } else if (resolution === '720p') {
-      width = 1280;
-      height = 720;
-    } else if (resolution === 'custom') {
+    if (resolution === 'custom') {
       width = Math.max(256, Math.min(8192, customWidth || 1920));
       height = Math.max(256, Math.min(8192, customHeight || 1080));
+    } else {
+      const matched = RESOLUTION_PRESET_OPTIONS.find((opt) => opt.id === resolution);
+      if (matched) {
+        width = matched.width;
+        height = matched.height;
+      }
     }
 
     // Ensure even pixel dimensions required by YUV420p video codecs
@@ -355,40 +341,27 @@ export const ExportModal: React.FC = () => {
                 onChange={(e) => {
                   const val = e.target.value as ResolutionOption;
                   setResolution(val);
-                  if (val === '4K') {
-                    setCustomWidth(3840);
-                    setCustomHeight(2160);
-                  } else if (val === '9_16_1080p') {
-                    setCustomWidth(1080);
-                    setCustomHeight(1920);
-                  } else if (val === '9_16_4k') {
-                    setCustomWidth(2160);
-                    setCustomHeight(3840);
-                  } else if (val === '2.7K') {
-                    setCustomWidth(2704);
-                    setCustomHeight(1520);
-                  } else if (val === '2K') {
-                    setCustomWidth(2560);
-                    setCustomHeight(1440);
-                  } else if (val === '1080p') {
-                    setCustomWidth(1920);
-                    setCustomHeight(1080);
-                  } else if (val === '720p') {
-                    setCustomWidth(1280);
-                    setCustomHeight(720);
+                  const matched = RESOLUTION_PRESET_OPTIONS.find((opt) => opt.id === val);
+                  if (matched) {
+                    setCustomWidth(matched.width);
+                    setCustomHeight(matched.height);
                   }
                 }}
                 disabled={isExporting}
                 className="bg-[#0D0E11] border border-[#222630] focus:border-[#38BDF8] rounded-lg px-3 py-2 text-xs font-mono text-[#F0F3F8] outline-none cursor-pointer"
               >
-                <option value="1080p">1080p FHD (1920 x 1080)</option>
-                <option value="9_16_1080p">9:16 Vertical FHD (1080 x 1920)</option>
-                <option value="9_16_4k">9:16 Vertical 4K (2160 x 3840)</option>
-                <option value="2K">2K QHD (2560 x 1440)</option>
-                <option value="2.7K">2.7K (2704 x 1520)</option>
-                <option value="4K">4K UHD (3840 x 2160)</option>
-                <option value="720p">720p HD (1280 x 720)</option>
-                <option value="custom">Custom (Width x Height)...</option>
+                {RESOLUTION_PRESET_GROUPS.map((group) => (
+                  <optgroup key={group.category} label={group.label} className="bg-[#0D0E11] text-[#94A3B8]">
+                    {RESOLUTION_PRESET_OPTIONS.filter((opt) => opt.category === group.category).map((opt) => (
+                      <option key={opt.id} value={opt.id} className="bg-[#14161B] text-[#F0F3F8]">
+                        {opt.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+                <option value="custom" className="bg-[#14161B] text-[#F0F3F8]">
+                  Custom (Width x Height)...
+                </option>
               </select>
             </div>
 
@@ -493,8 +466,11 @@ export const ExportModal: React.FC = () => {
                 {[
                   { label: '16:9 Landscape', w: 1920, h: 1080 },
                   { label: '9:16 Vertical (Shorts)', w: 1080, h: 1920 },
-                  { label: '1:1 Square', w: 1080, h: 1080 },
+                  { label: '9:16 720p', w: 720, h: 1280 },
                   { label: '4:5 Social', w: 1080, h: 1350 },
+                  { label: '3:4 Portrait', w: 1080, h: 1440 },
+                  { label: '9:19.5 Phone', w: 1080, h: 2340 },
+                  { label: '1:1 Square', w: 1080, h: 1080 },
                   { label: '21:9 Cinema', w: 2560, h: 1080 },
                 ].map((p) => (
                   <button

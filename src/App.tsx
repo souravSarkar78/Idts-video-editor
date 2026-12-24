@@ -28,6 +28,8 @@ export const App: React.FC = () => {
     togglePlayPause,
     stepFrames,
     splitClipAtPlayhead,
+    trimLeftAtPlayhead,
+    trimRightAtPlayhead,
     deleteClip,
     deleteSelectedClips,
     rippleDeleteClip,
@@ -72,6 +74,8 @@ export const App: React.FC = () => {
       togglePlayPause: state.togglePlayPause,
       stepFrames: state.stepFrames,
       splitClipAtPlayhead: state.splitClipAtPlayhead,
+      trimLeftAtPlayhead: state.trimLeftAtPlayhead,
+      trimRightAtPlayhead: state.trimRightAtPlayhead,
       deleteClip: state.deleteClip,
       deleteSelectedClips: state.deleteSelectedClips,
       rippleDeleteClip: state.rippleDeleteClip,
@@ -390,6 +394,14 @@ export const App: React.FC = () => {
             e.preventDefault();
             splitClipAtPlayhead();
             return;
+          case 'trim_left':
+            e.preventDefault();
+            trimLeftAtPlayhead();
+            return;
+          case 'trim_right':
+            e.preventDefault();
+            trimRightAtPlayhead();
+            return;
           case 'delete_clip': {
             const {
               selectedTransitionId,
@@ -489,6 +501,8 @@ export const App: React.FC = () => {
     togglePlayPause,
     stepFrames,
     splitClipAtPlayhead,
+    trimLeftAtPlayhead,
+    trimRightAtPlayhead,
     deleteClip,
     deleteSelectedClips,
     rippleDeleteClip,

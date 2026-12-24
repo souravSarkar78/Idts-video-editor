@@ -2900,128 +2900,169 @@ export const Inspector: React.FC = () => {
                 </div>
 
                 {/* 3. 3-Band Parametric EQ Mastering - Collapsed by default */}
-                <div className="rounded-lg bg-[#0D0E11] border border-[#222630] overflow-hidden">
-                  <div
-                    onClick={() => toggleAudioSection('eq')}
-                    className="p-3 flex items-center justify-between cursor-pointer hover:bg-[#14161F]/60 transition-colors select-none"
-                  >
-                    <span className="text-xs font-bold text-[#F0F3F8] flex items-center gap-1.5">
-                      <SlidersHorizontal size={13} className="text-[#38BDF8]" />
-                      <span>3-Band Parametric EQ</span>
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleApplyEqPreset(0, 0, 0);
-                        }}
-                        title="Reset EQ to Flat (0dB)"
-                        className="text-[#64748B] hover:text-[#38BDF8] transition-colors cursor-pointer"
+                {(() => {
+                  const hasCustomEq =
+                    Math.abs(bassGain) > 0.05 ||
+                    Math.abs(midGain) > 0.05 ||
+                    Math.abs(trebleGain) > 0.05;
+                  const fmtEq = (v: number) => (v > 0 ? `+${v.toFixed(1)}` : v.toFixed(1));
+                  const eqPresets = [
+                    { label: 'Flat', b: 0, m: 0, t: 0, title: 'Reset EQ to Flat (0dB)' },
+                    {
+                      label: 'Vocal',
+                      b: -2.0,
+                      m: 2.5,
+                      t: 3.5,
+                      title: 'Vocal Clarity (+2.5dB Mid, +3.5dB Treble, -2dB Bass)',
+                    },
+                    {
+                      label: 'Bass+',
+                      b: 4.5,
+                      m: 0,
+                      t: -1.0,
+                      title: 'Bass Punch (+4.5dB Low, -1dB Treble)',
+                    },
+                    {
+                      label: 'Radio',
+                      b: 2.0,
+                      m: 3.0,
+                      t: -3.0,
+                      title: 'Warm Radio (+2dB Bass, +3dB Mid, -3dB Treble)',
+                    },
+                  ];
+                  return (
+                    <div className="rounded-lg bg-[#0D0E11] border border-[#222630] overflow-hidden">
+                      <div
+                        onClick={() => toggleAudioSection('eq')}
+                        className="p-3 flex items-center justify-between cursor-pointer hover:bg-[#14161F]/60 transition-colors select-none"
                       >
-                        <RotateCcw size={12} />
-                      </button>
-                      <span className="text-[#8A92A6]">
-                        {audioSections.eq ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                      </span>
+                        <span className="text-xs font-bold text-[#F0F3F8] flex items-center gap-1.5">
+                          <SlidersHorizontal size={13} className="text-[#38BDF8]" />
+                          <span>3-Band Parametric EQ</span>
+                          {hasCustomEq && (
+                            <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-[#38BDF8]/15 text-[#38BDF8] border border-[#38BDF8]/35 ml-0.5">
+                              {fmtEq(bassGain)}/{fmtEq(midGain)}/{fmtEq(trebleGain)}
+                            </span>
+                          )}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (hasCustomEq) {
+                                handleApplyEqPreset(0, 0, 0);
+                              }
+                            }}
+                            title="Reset EQ to Flat (0dB)"
+                            className={`transition-colors cursor-pointer ${
+                              hasCustomEq
+                                ? 'text-[#8A92A6] hover:text-[#38BDF8]'
+                                : 'text-[#64748B] hover:text-[#38BDF8]'
+                            }`}
+                          >
+                            <RotateCcw size={12} />
+                          </button>
+                          <span className="text-[#8A92A6]">
+                            {audioSections.eq ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                          </span>
+                        </div>
+                      </div>
+
+                      {audioSections.eq && (
+                        <div className="p-3 pt-0 border-t border-[#1C202B] space-y-3 mt-1">
+                          {/* EQ Presets */}
+                          <div className="grid grid-cols-4 gap-1 pt-2">
+                            {eqPresets.map((preset) => {
+                              const isActive =
+                                Math.abs(bassGain - preset.b) < 0.05 &&
+                                Math.abs(midGain - preset.m) < 0.05 &&
+                                Math.abs(trebleGain - preset.t) < 0.05;
+                              return (
+                                <button
+                                  key={preset.label}
+                                  type="button"
+                                  onClick={() => handleApplyEqPreset(preset.b, preset.m, preset.t)}
+                                  title={preset.title}
+                                  className={`px-1.5 py-1 rounded text-[10px] font-semibold border transition-all cursor-pointer truncate ${
+                                    isActive
+                                      ? 'bg-[#38BDF8]/15 border-[#38BDF8]/40 text-[#38BDF8]'
+                                      : 'bg-[#181B22] hover:bg-[#222630] border-[#222630] text-[#8A92A6] hover:text-white'
+                                  }`}
+                                >
+                                  {preset.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          {/* Bass Band (100 Hz) */}
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-[#8A92A6]">Bass (100 Hz)</span>
+                              <span className="font-mono text-[10px] font-bold text-[#F0F3F8]">
+                                {fmtEq(bassGain)} dB
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-15}
+                              max={15}
+                              step={0.5}
+                              value={bassGain}
+                              onChange={(e) => handleBassChange(Number(e.target.value))}
+                              onDoubleClick={() => handleBassChange(0)}
+                              title="Double-click to reset Bass to 0.0 dB"
+                              className="w-full h-1.5 bg-[#222630] rounded appearance-none cursor-pointer accent-[#38BDF8]"
+                            />
+                          </div>
+
+                          {/* Mid Band (1 kHz) */}
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-[#8A92A6]">Mid (1.0 kHz)</span>
+                              <span className="font-mono text-[10px] font-bold text-[#F0F3F8]">
+                                {fmtEq(midGain)} dB
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-15}
+                              max={15}
+                              step={0.5}
+                              value={midGain}
+                              onChange={(e) => handleMidChange(Number(e.target.value))}
+                              onDoubleClick={() => handleMidChange(0)}
+                              title="Double-click to reset Mid to 0.0 dB"
+                              className="w-full h-1.5 bg-[#222630] rounded appearance-none cursor-pointer accent-[#38BDF8]"
+                            />
+                          </div>
+
+                          {/* Treble Band (8 kHz) */}
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-[#8A92A6]">Treble (8.0 kHz)</span>
+                              <span className="font-mono text-[10px] font-bold text-[#F0F3F8]">
+                                {fmtEq(trebleGain)} dB
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-15}
+                              max={15}
+                              step={0.5}
+                              value={trebleGain}
+                              onChange={(e) => handleTrebleChange(Number(e.target.value))}
+                              onDoubleClick={() => handleTrebleChange(0)}
+                              title="Double-click to reset Treble to 0.0 dB"
+                              className="w-full h-1.5 bg-[#222630] rounded appearance-none cursor-pointer accent-[#38BDF8]"
+                            />
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  </div>
-
-                  {audioSections.eq && (
-                    <div className="p-3 pt-0 border-t border-[#1C202B] space-y-3 mt-1">
-                      {/* EQ Presets */}
-                      <div className="grid grid-cols-4 gap-1">
-                        <button
-                          onClick={() => handleApplyEqPreset(0, 0, 0)}
-                          className={`px-1.5 py-1 rounded text-[10px] font-semibold border transition-all cursor-pointer ${
-                            bassGain === 0 && midGain === 0 && trebleGain === 0
-                              ? 'bg-[#38BDF8]/15 border-[#38BDF8]/40 text-[#38BDF8]'
-                              : 'bg-[#181B22] border-[#222630] text-[#8A92A6] hover:text-white'
-                          }`}
-                        >
-                          Flat
-                        </button>
-                        <button
-                          onClick={() => handleApplyEqPreset(-2.0, 2.5, 3.5)}
-                          className="px-1.5 py-1 rounded text-[10px] font-semibold bg-[#181B22] hover:bg-[#222630] border border-[#222630] text-[#8A92A6] hover:text-[#38BDF8] transition-all cursor-pointer truncate"
-                          title="Vocal Clarity (+2.5dB Mid, +3.5dB Treble, -2dB Bass)"
-                        >
-                          Vocal
-                        </button>
-                        <button
-                          onClick={() => handleApplyEqPreset(4.5, 0, -1.0)}
-                          className="px-1.5 py-1 rounded text-[10px] font-semibold bg-[#181B22] hover:bg-[#222630] border border-[#222630] text-[#8A92A6] hover:text-[#38BDF8] transition-all cursor-pointer truncate"
-                          title="Bass Punch (+4.5dB Low, -1dB Treble)"
-                        >
-                          Bass+
-                        </button>
-                        <button
-                          onClick={() => handleApplyEqPreset(2.0, 3.0, -3.0)}
-                          className="px-1.5 py-1 rounded text-[10px] font-semibold bg-[#181B22] hover:bg-[#222630] border border-[#222630] text-[#8A92A6] hover:text-[#38BDF8] transition-all cursor-pointer truncate"
-                          title="Warm Radio (+2dB Bass, +3dB Mid, -3dB Treble)"
-                        >
-                          Radio
-                        </button>
-                      </div>
-
-                      {/* Bass Band (100 Hz) */}
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[11px]">
-                          <span className="text-[#8A92A6]">Bass (100 Hz)</span>
-                          <span className="font-mono text-[10px] font-bold text-[#F0F3F8]">
-                            {bassGain > 0 ? `+${bassGain.toFixed(1)}` : bassGain.toFixed(1)} dB
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min={-15}
-                          max={15}
-                          step={0.5}
-                          value={bassGain}
-                          onChange={(e) => handleBassChange(Number(e.target.value))}
-                          className="w-full h-1.5 bg-[#222630] rounded appearance-none cursor-pointer accent-[#38BDF8]"
-                        />
-                      </div>
-
-                      {/* Mid Band (1 kHz) */}
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[11px]">
-                          <span className="text-[#8A92A6]">Mid (1.0 kHz)</span>
-                          <span className="font-mono text-[10px] font-bold text-[#F0F3F8]">
-                            {midGain > 0 ? `+${midGain.toFixed(1)}` : midGain.toFixed(1)} dB
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min={-15}
-                          max={15}
-                          step={0.5}
-                          value={midGain}
-                          onChange={(e) => handleMidChange(Number(e.target.value))}
-                          className="w-full h-1.5 bg-[#222630] rounded appearance-none cursor-pointer accent-[#38BDF8]"
-                        />
-                      </div>
-
-                      {/* Treble Band (8 kHz) */}
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[11px]">
-                          <span className="text-[#8A92A6]">Treble (8.0 kHz)</span>
-                          <span className="font-mono text-[10px] font-bold text-[#F0F3F8]">
-                            {trebleGain > 0 ? `+${trebleGain.toFixed(1)}` : trebleGain.toFixed(1)} dB
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min={-15}
-                          max={15}
-                          step={0.5}
-                          value={trebleGain}
-                          onChange={(e) => handleTrebleChange(Number(e.target.value))}
-                          className="w-full h-1.5 bg-[#222630] rounded appearance-none cursor-pointer accent-[#38BDF8]"
-                        />
-                      </div>
-                    </div>
-                  )}
-                </div>
+                  );
+                })()}
 
                 {/* 4. Multi-Track Dynamic Auto-Ducking - Collapsed by default */}
                 {parentTrack && (

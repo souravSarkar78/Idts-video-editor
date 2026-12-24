@@ -40,7 +40,15 @@ import {
   MousePointer,
   X,
 } from 'lucide-react';
-import { Diamond, Subtitles, Waves } from '@/components/Icons';
+import {
+  Diamond,
+  SplitBrackets,
+  Subtitles,
+  TrimEdge,
+  TrimLeftBrackets,
+  TrimRightBrackets,
+  Waves,
+} from '@/components/Icons';
 import { useShallow } from 'zustand/react/shallow';
 import { useTimelineStore } from '../../store/timelineStore';
 import { useShortcutStore } from '../../store/shortcutStore';
@@ -123,6 +131,8 @@ export const Timeline: React.FC = () => {
     selectClip,
     selectClips,
     splitClipAtPlayhead,
+    trimLeftAtPlayhead,
+    trimRightAtPlayhead,
     deleteClip,
     deleteSelectedClips,
     extractAudioFromClip,
@@ -222,6 +232,8 @@ export const Timeline: React.FC = () => {
       selectClip: state.selectClip,
       selectClips: state.selectClips,
       splitClipAtPlayhead: state.splitClipAtPlayhead,
+      trimLeftAtPlayhead: state.trimLeftAtPlayhead,
+      trimRightAtPlayhead: state.trimRightAtPlayhead,
       deleteClip: state.deleteClip,
       deleteSelectedClips: state.deleteSelectedClips,
       extractAudioFromClip: state.extractAudioFromClip,
@@ -381,6 +393,15 @@ export const Timeline: React.FC = () => {
   const justFinishedMarqueeDragRef = useRef(false);
   const cursorModeShortcut = useShortcutStore(
     (state) => state.shortcuts['toggle_cursor_mode'] || 'v'
+  ).toUpperCase();
+  const splitShortcut = useShortcutStore(
+    (state) => state.shortcuts['split_clip'] || 'c'
+  ).toUpperCase();
+  const trimLeftShortcut = useShortcutStore(
+    (state) => state.shortcuts['trim_left'] || 'q'
+  ).toUpperCase();
+  const trimRightShortcut = useShortcutStore(
+    (state) => state.shortcuts['trim_right'] || 'w'
   ).toUpperCase();
 
   // Selection completeness guard ref to prevent stale closures during drag sessions
@@ -1306,18 +1327,37 @@ export const Timeline: React.FC = () => {
 
           <div className="h-4 w-[1px] bg-[#222630] mx-0.5" />
 
-          {/* 4. Split Clip */}
-          <button
-            onClick={() => splitClipAtPlayhead()}
-            title={
-              selectedClipIds.length > 1
-                ? `Split ${selectedClipIds.length} Selected Clips at Playhead (C)`
-                : 'Split at Playhead (C)'
-            }
-            className="w-7 h-7 flex items-center justify-center rounded-md bg-[#1C202B] hover:bg-[#252B3A] text-[#8A92A6] hover:text-[#38BDF8] transition-colors border border-[#222630] cursor-pointer"
-          >
-            <Scissors size={13} />
-          </button>
+          {/* 4. Split / Trim Left / Trim Right at Playhead */}
+          <div className="flex items-center bg-[#101217] p-0.5 rounded-md border border-[#222630] gap-0.5">
+            <button
+              type="button"
+              onClick={() => splitClipAtPlayhead()}
+              title={
+                selectedClipIds.length > 1
+                  ? `Split ${selectedClipIds.length} Selected Clips at Playhead (${splitShortcut})`
+                  : `Split at Playhead (${splitShortcut})`
+              }
+              className="w-6 h-6 flex items-center justify-center rounded hover:bg-[#252B3A] text-[#CBD5E1] hover:text-[#38BDF8] transition-colors cursor-pointer"
+            >
+              <SplitBrackets size={13} />
+            </button>
+            <button
+              type="button"
+              onClick={() => trimLeftAtPlayhead()}
+              title={`Trim / Delete Left to Playhead (${trimLeftShortcut}): Cut everything left of the playhead`}
+              className="w-6 h-6 flex items-center justify-center rounded hover:bg-[#252B3A] text-[#CBD5E1] hover:text-[#38BDF8] transition-colors cursor-pointer"
+            >
+              <TrimLeftBrackets size={13} />
+            </button>
+            <button
+              type="button"
+              onClick={() => trimRightAtPlayhead()}
+              title={`Trim / Delete Right to Playhead (${trimRightShortcut}): Cut everything right of the playhead`}
+              className="w-6 h-6 flex items-center justify-center rounded hover:bg-[#252B3A] text-[#CBD5E1] hover:text-[#38BDF8] transition-colors cursor-pointer"
+            >
+              <TrimRightBrackets size={13} />
+            </button>
+          </div>
 
           {/* 5. Edge Drag Mode Switcher */}
           <div className="flex items-center bg-[#101217] p-0.5 rounded-md border border-[#222630]">
@@ -1330,7 +1370,7 @@ export const Timeline: React.FC = () => {
               }`}
               title="Trim / Recover Mode (T): Drag clip edges to trim or recover hidden video (Hold Alt for Slow-Mo)"
             >
-              <Scissors size={12} className={edgeDragMode === 'trim' ? 'text-white' : 'text-[#8A92A6]'} />
+              <TrimEdge size={13} className={edgeDragMode === 'trim' ? 'text-white' : 'text-[#8A92A6]'} />
             </button>
             <button
               onClick={() => setEdgeDragMode('stretch')}
@@ -1955,14 +1995,42 @@ export const Timeline: React.FC = () => {
             className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-[#1C202B] text-[#F0F3F8] transition-colors cursor-pointer text-left"
           >
             <div className="flex items-center gap-2.5">
-              <Scissors size={13} className="text-[#8A92A6]" />
+              <SplitBrackets size={13} className="text-[#8A92A6]" />
               <span>
                 {selectedClipIds.length > 1 && selectedClipIds.includes(contextMenu.clipId)
                   ? `Split All ${selectedClipIds.length} Selected Clips at Playhead`
                   : 'Split at Playhead'}
               </span>
             </div>
-            <span className="text-[10px] font-mono text-[#64748B]">C</span>
+            <span className="text-[10px] font-mono text-[#64748B]">{splitShortcut}</span>
+          </button>
+
+          <button
+            onClick={() => {
+              trimLeftAtPlayhead(contextMenu.clipId);
+              setContextMenu(null);
+            }}
+            className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-[#1C202B] text-[#F0F3F8] transition-colors cursor-pointer text-left"
+          >
+            <div className="flex items-center gap-2.5">
+              <TrimLeftBrackets size={13} className="text-[#8A92A6]" />
+              <span>Trim / Delete Left to Playhead</span>
+            </div>
+            <span className="text-[10px] font-mono text-[#64748B]">{trimLeftShortcut}</span>
+          </button>
+
+          <button
+            onClick={() => {
+              trimRightAtPlayhead(contextMenu.clipId);
+              setContextMenu(null);
+            }}
+            className="w-full flex items-center justify-between px-3 py-1.5 hover:bg-[#1C202B] text-[#F0F3F8] transition-colors cursor-pointer text-left"
+          >
+            <div className="flex items-center gap-2.5">
+              <TrimRightBrackets size={13} className="text-[#8A92A6]" />
+              <span>Trim / Delete Right to Playhead</span>
+            </div>
+            <span className="text-[10px] font-mono text-[#64748B]">{trimRightShortcut}</span>
           </button>
 
           <button
@@ -2056,7 +2124,7 @@ export const Timeline: React.FC = () => {
               : 'bg-[#38BDF8]/95 text-[#0D0E11] border-[#38BDF8] shadow-[0_0_14px_rgba(56, 189, 248,0.5)]'
           }`}
         >
-          {trimDragTooltip.isSlowMo ? <Gauge size={13} /> : <Scissors size={13} />}
+          {trimDragTooltip.isSlowMo ? <Gauge size={13} /> : <TrimEdge size={13} />}
           <span>{trimDragTooltip.text}</span>
         </div>
       )}

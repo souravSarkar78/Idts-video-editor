@@ -31,10 +31,12 @@ import {
   getInterpolatedVolumeDb,
   getSharedAudioContext,
   getTrackDspClock,
+  hasAudioBufferLoadFailed,
   isTrackBufferActive,
   loadAudioBuffer,
   startTrackBufferPlayback,
   stopTrackBufferPlayback,
+  subscribeAudioBufferLoaded,
   unlockAudioContext,
   updateTrackDspParameters,
 } from '../../utils/audioMastering';
@@ -570,8 +572,16 @@ export const ProgramMonitor: React.FC = () => {
   );
 
   // Fast helper to determine the topmost visible video clip at any given timeline second
-  const getTopClipAt = (sec: number): Clip | null => {
-    for (const t of allVideoTracks) {
+  const getTopClipAt = (sec: number, tracksOverride?: typeof tracks): Clip | null => {
+    const videoList = tracksOverride
+      ? tracksOverride.filter(
+          (t) =>
+            (t.trackType === 'video' || t.type === 'video') &&
+            t.visible !== false &&
+            t.isVisible !== false
+        )
+      : allVideoTracks;
+    for (const t of videoList) {
       for (const c of t.clips || []) {
         const s = c.startPositionSeconds ?? (c.startTimeMs ? c.startTimeMs / 1000 : 0);
         const dur = c.durationSeconds ?? (c.durationMs ? c.durationMs / 1000 : 10);
@@ -1003,7 +1013,8 @@ export const ProgramMonitor: React.FC = () => {
 
   const getFreshClip = (clip: Clip | null | undefined): Clip | null => {
     if (!clip) return null;
-    for (const t of tracks || []) {
+    const liveTracks = useTimelineStore.getState().tracks;
+    for (const t of liveTracks || tracks || []) {
       const c = t.clips?.find((item) => item.id === clip.id);
       if (c) return c;
     }
@@ -1450,9 +1461,88 @@ export const ProgramMonitor: React.FC = () => {
   // Sync audio volume, ducking, mute levels, and live Web Audio DSP (HPF / EQ / Dynamics)
   const PROGRAM_VIDEO_DSP_TRACK = '__program_video_audio__';
   const lastProgramDspSeekRef = useRef<number>(-999);
+  const [dspBufferRevision, setDspBufferRevision] = useState(0);
 
   useEffect(() => {
-    if (!currentActiveClip) {
+    return subscribeAudioBufferLoaded(() => {
+      setDspBufferRevision((v) => v + 1);
+    });
+  }, []);
+
+  const isAudioCapableVideoClip = (c?: Clip | null): boolean =>
+    Boolean(
+      c &&
+        !c.isAdjustmentLayer &&
+        c.mediaType !== 'adjustment_layer' &&
+        (c.mediaType as string) !== 'adjustment' &&
+        c.textContent === undefined &&
+        c.mediaType !== 'image' &&
+        c.hasAudio !== false &&
+        !c.audioExtracted &&
+        c.filePath &&
+        c.filePath !== 'adjustment_layer'
+    );
+
+  // If the topmost layer is a text/image/adjustment overlay, pick the topmost audio-capable video layer beneath it
+  const primaryAudioLayer = isAudioCapableVideoClip(activeLayer?.clip)
+    ? activeLayer
+    : activeVideoLayers.find((l) => isAudioCapableVideoClip(l.clip)) || activeLayer;
+
+  // Preload AudioBuffers for active video clips so Web Audio EQ/DSP engages immediately with zero delay
+  useEffect(() => {
+    for (const layer of activeVideoLayers) {
+      const c = layer.clip;
+      if (!isAudioCapableVideoClip(c)) continue;
+      const np = c.audioProcessing?.noiseProfile;
+      const p = np?.noiseReductionEnabled && np?.denoisedAudioPath ? np.denoisedAudioPath : c.filePath;
+      if (p && !getCachedAudioBuffer(p) && !hasAudioBufferLoadFailed(p)) {
+        loadAudioBuffer(p);
+      }
+    }
+  }, [activeVideoLayers]);
+
+  const primaryDspMeta = (() => {
+    const clip = primaryAudioLayer?.clip;
+    const isMuted = Boolean(primaryAudioLayer?.track?.muted || primaryAudioLayer?.track?.isMuted);
+    const ap = clip?.audioProcessing;
+    const np = ap?.noiseProfile;
+    const hasDenoised = Boolean(np?.noiseReductionEnabled && np?.denoisedAudioPath);
+    const dspSrcPath = hasDenoised && np?.denoisedAudioPath ? np.denoisedAudioPath : clip?.filePath || '';
+    const speed = clip?.speedProfile?.speedMultiplier ?? 1.0;
+    const isNormalSpeed = Math.abs(speed - 1.0) < 0.02;
+    const hasCustomDsp = Boolean(
+      clip &&
+        isAudioCapableVideoClip(clip) &&
+        isNormalSpeed &&
+        (ap?.highPassEnabled ||
+          ap?.dynamicsEnabled ||
+          Math.abs(ap?.bassGain ?? clip.bassGain ?? 0) > 0.05 ||
+          Math.abs(ap?.midGain ?? clip.midGain ?? 0) > 0.05 ||
+          Math.abs(ap?.trebleGain ?? clip.trebleGain ?? 0) > 0.05 ||
+          Math.abs(ap?.pan ?? clip.pan ?? 0) > 0.05)
+    );
+    const isDspBufferActiveNow = Boolean(
+      hasCustomDsp &&
+        dspSrcPath &&
+        isPlaying &&
+        !isScrubbing &&
+        !isMuted &&
+        getCachedAudioBuffer(dspSrcPath)
+    );
+    return {
+      clip,
+      isMuted,
+      ap,
+      np,
+      hasDenoised,
+      dspSrcPath,
+      hasCustomDsp,
+      isDspBufferActiveNow,
+    };
+  })();
+
+  useEffect(() => {
+    if (!primaryAudioLayer?.clip || !isAudioCapableVideoClip(primaryAudioLayer.clip)) {
       stopTrackBufferPlayback(PROGRAM_VIDEO_DSP_TRACK);
       if (videoRef.current) {
         videoRef.current.muted = true;
@@ -1465,51 +1555,32 @@ export const ProgramMonitor: React.FC = () => {
       return;
     }
 
-    const isMuted = Boolean(activeLayer?.track?.muted || activeLayer?.track?.isMuted);
-    const clip = activeLayer?.clip;
-    const clipStart = clip?.startPositionSeconds ?? 0;
+    const { clip, isMuted, ap, np, hasDenoised, dspSrcPath, hasCustomDsp } = primaryDspMeta;
+    const clipStart = clip?.startPositionSeconds ?? (clip?.startTimeMs != null ? clip.startTimeMs / 1000 : 0);
     const volumeDb = clip ? getInterpolatedVolumeDb(clip, playhead - clipStart) : 0;
 
     // Check dialogue activity on speech tracks for auto-ducking
     const isAnyDialogueActive = (tracks || []).some((t) => {
-      if (t.id === activeLayer?.track?.id) return false;
+      if (t.id === primaryAudioLayer?.track?.id) return false;
       const isSpeechTrack =
         (t.name || '').toLowerCase().includes('voice') ||
         (t.name || '').toLowerCase().includes('dialogue') ||
         (t.name || '').toLowerCase().includes('mic');
       if (!isSpeechTrack) return false;
       return (t.clips || []).some((c) => {
-        const s = c.startPositionSeconds ?? 0;
-        const d = c.durationSeconds ?? 10;
+        const s = c.startPositionSeconds ?? (c.startTimeMs != null ? c.startTimeMs / 1000 : 0);
+        const d = c.durationSeconds ?? (c.durationMs != null ? c.durationMs / 1000 : 10);
         return playhead >= s && playhead < s + d;
       });
     });
 
-    const isDucked = Boolean(activeLayer?.track?.ducking?.duckingEnabled && isAnyDialogueActive);
-    const duckingDb = isDucked ? (activeLayer?.track?.ducking?.attenuationDb ?? -14) : 0;
+    const isDucked = Boolean(primaryAudioLayer?.track?.ducking?.duckingEnabled && isAnyDialogueActive);
+    const duckingDb = isDucked ? (primaryAudioLayer?.track?.ducking?.attenuationDb ?? -14) : 0;
     const totalDb = volumeDb + duckingDb;
     const linearGain = isMuted || totalDb <= -58 ? 0 : Math.pow(10, totalDb / 20);
 
     const activeVid = activePlayer === 'player1' ? videoRef.current : incomingVideoRef.current;
     const standbyVid = activePlayer === 'player1' ? incomingVideoRef.current : videoRef.current;
-
-    const ap = clip?.audioProcessing;
-    const np = ap?.noiseProfile;
-    const hasDenoised = Boolean(np?.noiseReductionEnabled && np?.denoisedAudioPath);
-    const dspSrcPath = (hasDenoised && np?.denoisedAudioPath) ? np.denoisedAudioPath : clip?.filePath || '';
-
-    const speed = clip?.speedProfile?.speedMultiplier ?? 1.0;
-    const isNormalSpeed = Math.abs(speed - 1.0) < 0.02;
-    const hasCustomDsp = Boolean(
-      clip &&
-      isNormalSpeed &&
-      (ap?.highPassEnabled ||
-        ap?.dynamicsEnabled ||
-        Math.abs(ap?.bassGain ?? clip.bassGain ?? 0) > 0.05 ||
-        Math.abs(ap?.midGain ?? clip.midGain ?? 0) > 0.05 ||
-        Math.abs(ap?.trebleGain ?? clip.trebleGain ?? 0) > 0.05 ||
-        Math.abs(ap?.pan ?? clip.pan ?? 0) > 0.05)
-    );
 
     let usingDspBuffer = false;
     if (hasCustomDsp && dspSrcPath) {
@@ -1531,10 +1602,12 @@ export const ProgramMonitor: React.FC = () => {
 
       const cachedBuf = getCachedAudioBuffer(dspSrcPath);
       if (!cachedBuf) {
-        loadAudioBuffer(dspSrcPath);
+        if (!hasAudioBufferLoadFailed(dspSrcPath)) {
+          loadAudioBuffer(dspSrcPath);
+        }
       } else if (isPlaying && !isScrubbing && !isMuted && clip) {
         unlockAudioContext();
-        const inPoint = clip.inPointSeconds ?? 0;
+        const inPoint = clip.inPointSeconds ?? (clip.sourceOffsetMs != null ? clip.sourceOffsetMs / 1000 : 0);
         const targetOffset = Math.max(0, playhead - clipStart + inPoint);
         const dspClock = getTrackDspClock(PROGRAM_VIDEO_DSP_TRACK);
         const isDriftOrSeek =
@@ -1554,8 +1627,9 @@ export const ProgramMonitor: React.FC = () => {
       stopTrackBufferPlayback(PROGRAM_VIDEO_DSP_TRACK);
     }
 
+    const primaryIsTopActive = primaryAudioLayer?.clip?.id === activeLayer?.clip?.id;
     if (activeVid) {
-      if (hasDenoised || usingDspBuffer) {
+      if (!primaryIsTopActive || hasDenoised || usingDspBuffer) {
         activeVid.muted = true;
         activeVid.volume = 0;
       } else {
@@ -1566,6 +1640,20 @@ export const ProgramMonitor: React.FC = () => {
     if (standbyVid) {
       standbyVid.muted = true;
       standbyVid.volume = 0;
+    }
+
+    // If audio is driven by an underlay layer, mute/gain that underlay video element directly
+    if (!primaryIsTopActive && primaryAudioLayer?.track?.id) {
+      const uVid = underlayVideosRef.current[primaryAudioLayer.track.id];
+      if (uVid) {
+        if (hasDenoised || usingDspBuffer) {
+          uVid.muted = true;
+          uVid.volume = 0;
+        } else {
+          uVid.muted = isMuted || linearGain === 0;
+          uVid.volume = isMuted ? 0 : Math.max(0, Math.min(1.0, linearGain));
+        }
+      }
     }
 
     if (denoisedAudioPlayerRef.current) {
@@ -1583,12 +1671,18 @@ export const ProgramMonitor: React.FC = () => {
     }
   }, [
     activePlayer,
-    currentActiveClip,
-    activeLayer?.clip?.volumeDb,
-    activeLayer?.clip?.audioProcessing,
-    activeLayer?.track?.muted,
-    activeLayer?.track?.isMuted,
-    activeLayer?.track?.ducking,
+    activeLayer?.clip?.id,
+    primaryAudioLayer?.clip?.id,
+    primaryAudioLayer?.clip?.volumeDb,
+    primaryAudioLayer?.clip?.bassGain,
+    primaryAudioLayer?.clip?.midGain,
+    primaryAudioLayer?.clip?.trebleGain,
+    primaryAudioLayer?.clip?.pan,
+    primaryAudioLayer?.clip?.audioProcessing,
+    primaryAudioLayer?.track?.muted,
+    primaryAudioLayer?.track?.isMuted,
+    primaryAudioLayer?.track?.ducking,
+    dspBufferRevision,
     isPlaying,
     isScrubbing,
     playhead,
@@ -2213,7 +2307,7 @@ export const ProgramMonitor: React.FC = () => {
 
       // Sync clock against audio or video hardware decoders to eliminate playhead-audio drift
       const audioClock = getActiveAudioClock();
-      const topClip = getTopClipAt(nextPlayhead);
+      const topClip = getTopClipAt(nextPlayhead, state.tracks);
       const masterVideo = activePlayerRef.current === 'player2' ? incomingVideoRef.current : videoRef.current;
       const rawMasterClip = activePlayerRef.current === 'player2' ? player2Clip : player1Clip;
       const masterClip = getFreshClip(rawMasterClip);
@@ -2526,7 +2620,18 @@ export const ProgramMonitor: React.FC = () => {
         if (uVid && !uVid.paused) uVid.pause();
       });
     };
-  }, [isPlaying, isScrubbing, player1Clip, player2Clip, currentActiveClip, tracks, safeSeek, playVideoSafely, stabilizedPreviewSrc]);
+  }, [
+    isPlaying,
+    isScrubbing,
+    player1Clip?.id,
+    player2Clip?.id,
+    currentActiveClip?.id,
+    currentActiveClip?.filePath,
+    currentActiveClip?.proxyPath,
+    safeSeek,
+    playVideoSafely,
+    stabilizedPreviewSrc,
+  ]);
 
   // Audio VU meter dynamics during playback
   useEffect(() => {
@@ -3359,7 +3464,12 @@ export const ProgramMonitor: React.FC = () => {
                 }}
                 className={`absolute inset-0 w-full h-full ${previewFitClass}`}
                 playsInline
-                muted={activePlayer !== 'player1' || Boolean(activeLayer?.track.muted || activeLayer?.track.isMuted)}
+                muted={
+                  activePlayer !== 'player1' ||
+                  Boolean(activeLayer?.track.muted || activeLayer?.track.isMuted) ||
+                  (primaryAudioLayer?.clip?.id === activeLayer?.clip?.id &&
+                    (primaryDspMeta.hasDenoised || primaryDspMeta.isDspBufferActiveNow))
+                }
               />
             );
           })()}
@@ -3413,7 +3523,12 @@ export const ProgramMonitor: React.FC = () => {
                 }}
                 className={`absolute inset-0 w-full h-full ${previewFitClass}`}
                 playsInline
-                muted={activePlayer !== 'player2' || Boolean(activeLayer?.track.muted || activeLayer?.track.isMuted)}
+                muted={
+                  activePlayer !== 'player2' ||
+                  Boolean(activeLayer?.track.muted || activeLayer?.track.isMuted) ||
+                  (primaryAudioLayer?.clip?.id === activeLayer?.clip?.id &&
+                    (primaryDspMeta.hasDenoised || primaryDspMeta.isDspBufferActiveNow))
+                }
               />
             );
           })()}
@@ -3468,7 +3583,11 @@ export const ProgramMonitor: React.FC = () => {
                 style={layerStyle}
                 className={`absolute inset-0 w-full h-full ${previewFitClass} pointer-events-none`}
                 playsInline
-                muted={Boolean(layer.track.muted || layer.track.isMuted)}
+                muted={
+                  Boolean(layer.track.muted || layer.track.isMuted) ||
+                  (primaryAudioLayer?.clip?.id === layer.clip.id &&
+                    (primaryDspMeta.hasDenoised || primaryDspMeta.isDspBufferActiveNow))
+                }
               />
             );
           })}

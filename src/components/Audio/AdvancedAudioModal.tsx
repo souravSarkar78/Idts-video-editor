@@ -1081,11 +1081,9 @@ export const AdvancedAudioModal: React.FC = () => {
 
   return (
     <div
-      onClick={handleCancelModal}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 select-none"
     >
       <div
-        onClick={(e) => e.stopPropagation()}
         className="w-full max-w-2xl max-h-[88vh] bg-[#12151C] border border-[#252A38] rounded-xl shadow-2xl overflow-hidden flex flex-col"
       >
         <audio ref={fallbackAudioRef} className="hidden" preload="auto" />

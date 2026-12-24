@@ -1,10 +1,12 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useTimelineStore } from '../../store/timelineStore';
 import {
   getInterpolatedVolumeDb,
   updateTrackDspParameters,
   loadAudioBuffer,
   getCachedAudioBuffer,
+  hasAudioBufferLoadFailed,
+  subscribeAudioBufferLoaded,
   startTrackBufferPlayback,
   stopTrackBufferPlayback,
   isTrackBufferActive,
@@ -33,6 +35,13 @@ export const TimelineAudioPlayer: React.FC = () => {
   const voiceoverMuteTimeline = useTimelineStore((state) => state.voiceoverMuteTimeline);
 
   const audioRefs = useRef<{ [trackId: string]: HTMLAudioElement }>({});
+  const [bufferLoadVersion, setBufferLoadVersion] = useState(0);
+
+  useEffect(() => {
+    return subscribeAudioBufferLoaded(() => {
+      setBufferLoadVersion((v) => v + 1);
+    });
+  }, []);
 
   // Pre-load all audio clips into decoded AudioBuffers so Web Audio DSP is instant
   useEffect(() => {
@@ -43,7 +52,7 @@ export const TimelineAudioPlayer: React.FC = () => {
       for (const c of t.clips || []) {
         const np = c.audioProcessing?.noiseProfile;
         const audioSrc = (np?.noiseReductionEnabled && np?.denoisedAudioPath) ? np.denoisedAudioPath : c.filePath;
-        if (audioSrc) {
+        if (audioSrc && !getCachedAudioBuffer(audioSrc) && !hasAudioBufferLoadFailed(audioSrc)) {
           loadAudioBuffer(audioSrc);
         }
       }
@@ -87,8 +96,8 @@ export const TimelineAudioPlayer: React.FC = () => {
 
       // Find active clip at playhead
       const activeClip = (track.clips || []).find((c) => {
-        const s = c.startPositionSeconds ?? 0;
-        const d = c.durationSeconds ?? 10;
+        const s = c.startPositionSeconds ?? (c.startTimeMs != null ? c.startTimeMs / 1000 : 0);
+        const d = c.durationSeconds ?? (c.durationMs != null ? c.durationMs / 1000 : 10);
         return playhead >= s && playhead < s + d;
       });
 
@@ -116,8 +125,8 @@ export const TimelineAudioPlayer: React.FC = () => {
         }
 
         // Precise timecode alignment
-        const clipStart = activeClip.startPositionSeconds ?? 0;
-        const inPoint = activeClip.inPointSeconds ?? 0;
+        const clipStart = activeClip.startPositionSeconds ?? (activeClip.startTimeMs != null ? activeClip.startTimeMs / 1000 : 0);
+        const inPoint = activeClip.inPointSeconds ?? (activeClip.sourceOffsetMs != null ? activeClip.sourceOffsetMs / 1000 : 0);
         const targetTime = Math.max(0, playhead - clipStart + inPoint);
 
         // Mute / Solo calculation
@@ -164,7 +173,7 @@ export const TimelineAudioPlayer: React.FC = () => {
           ? np.denoisedAudioPath
           : activeClip.filePath;
         const cachedBuf = getCachedAudioBuffer(rawAudioPath);
-        if (!cachedBuf) {
+        if (!cachedBuf && !hasAudioBufferLoadFailed(rawAudioPath)) {
           loadAudioBuffer(rawAudioPath);
         }
 
@@ -180,9 +189,12 @@ export const TimelineAudioPlayer: React.FC = () => {
             if (!isTrackBufferActive(track.id, rawAudioPath) || isSeekJump) {
               startTrackBufferPlayback(track.id, cachedBuf, targetTime, rawAudioPath);
             }
-            // Silence HTML audio element so we only hear the DSP chain
+            // Silence & pause HTML audio element so we only hear the DSP chain without clock conflicts
             audio.muted = true;
             audio.volume = 0;
+            if (!audio.paused) {
+              audio.pause();
+            }
           } else {
             // Fallback while buffer is first decoding
             stopTrackBufferPlayback(track.id);
@@ -232,7 +244,7 @@ export const TimelineAudioPlayer: React.FC = () => {
         delete audioRefs.current[id];
       }
     }
-  }, [tracks, isPlaying, playhead, isRecordingVoiceover, voiceoverMuteTimeline]);
+  }, [tracks, isPlaying, playhead, isRecordingVoiceover, voiceoverMuteTimeline, bufferLoadVersion]);
 
   // Pause all on unmount
   useEffect(() => {
